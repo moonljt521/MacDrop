@@ -22,6 +22,8 @@ object ReceiverRuntime {
     @Volatile var advertiseError: String = ""
     /** 一次性提示（如「已信任 X，自动接收中」），界面显示过就清空 */
     @Volatile var notice: String = ""
+    /** 界面是否在前台：前台用弹框确认，后台改用通知，避免同一件事提示两遍 */
+    @Volatile var appVisible: Boolean = false
 
     /**
      * 每次有文件接收完成就 +1。

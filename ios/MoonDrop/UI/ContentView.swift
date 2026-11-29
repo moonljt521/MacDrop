@@ -63,6 +63,12 @@ struct ContentView: View {
         .onChange(of: prefs.appearance) { appearance in
             applyAppearance(appearance)
         }
+        .onChange(of: model.openHistoryRequest) { request in
+            // 点「接收完成」通知进来：直接落到传输记录
+            guard request else { return }
+            model.openHistoryRequest = false
+            sheet = .history
+        }
     }
 
     private func applyAppearance(_ appearance: MoonAppearance) {

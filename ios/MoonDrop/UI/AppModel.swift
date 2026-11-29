@@ -73,6 +73,8 @@ final class AppModel: ObservableObject {
     @Published var showingReceiveConfirmation = false
     /// 信任的设备名单（被信任的设备发文件时直接接收）
     @Published private(set) var trustedDevices: [TrustedDevice] = []
+    /// 点「接收完成」通知进来时置位：界面收到后打开传输记录并复位
+    @Published var openHistoryRequest = false
 
     @Published private(set) var received: [ReceivedItem] = []
     @Published private(set) var sentRecords: [SentRecord] = []
@@ -173,6 +175,11 @@ final class AppModel: ObservableObject {
         server.isTrusted = { confirmation in
             TrustedDeviceStore.shared.isTrusted(deviceID: confirmation.senderID,
                                                 senderName: confirmation.senderName)
+        }
+        wireNotifications()
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                              object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.handleBecameActive() }
         }
         server.onAutoAccepted = { [weak self] confirmation in
             MobileLog.write("已信任 \(confirmation.senderName)，自动接收")
@@ -773,6 +780,8 @@ final class AppModel: ObservableObject {
         resultText = moonTF("已接收：%@", url.lastPathComponent)
         resultIsError = false
         refreshReceived()
+        // 不在前台时补一条通知，点进去就是传输记录
+        NotificationBridge.shared.showReceived(name: url.lastPathComponent)
         if autoSaveToPhotos, PhotoSaver.isMedia(url) {
             PhotoSaver.save(url) { [weak self] result in
                 guard let self else { return }
@@ -837,6 +846,12 @@ final class AppModel: ObservableObject {
     private func queueReceiveConfirmation(_ confirmation: ReceiveConfirmation) {
         guard !confirmationQueue.contains(where: { $0.batchID == confirmation.batchID }) else { return }
         confirmationQueue.append(confirmation)
+        // 不在前台时用通知确认，用户不用打开 App 就能接
+        NotificationBridge.shared.showConfirmation(batchID: confirmation.batchID,
+                                                   senderName: confirmation.senderName,
+                                                   fileCount: confirmation.fileCount,
+                                                   totalBytes: confirmation.totalBytes,
+                                                   firstName: confirmation.firstName)
         presentNextReceiveConfirmation()
     }
 
@@ -858,6 +873,28 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 从通知直接处理某个批次：不依赖界面当前展示的是哪一个
+    func resolveConfirmation(batchID: String, accepted: Bool) {
+        MobileLog.write("通知操作 accepted=\(accepted) batch=\(batchID.prefix(8))")
+        server.resolveConfirmation(batchID: batchID, accepted: accepted)
+        removeReceiveConfirmation(batchID: batchID)
+        NotificationBridge.shared.dismissConfirmation(batchID: batchID)
+    }
+
+    private func wireNotifications() {
+        NotificationBridge.shared.onResolve = { [weak self] batchID, accepted in
+            Task { @MainActor in self?.resolveConfirmation(batchID: batchID, accepted: accepted) }
+        }
+        NotificationBridge.shared.onOpenHistory = { [weak self] in
+            Task { @MainActor in self?.openHistoryRequest = true }
+        }
+    }
+
+    private func handleBecameActive() {
+        // 回到前台由界面弹框接手，通知不必继续挂着
+        NotificationBridge.shared.dismissAllConfirmations()
+    }
+
     func resolveReceiveConfirmation(accepted: Bool, trustSender: Bool = false) {
         guard let confirmation = receiveConfirmation else {
             MobileLog.write("确认失败：当前没有待处理请求")
@@ -871,6 +908,7 @@ final class AppModel: ObservableObject {
         }
         server.resolveConfirmation(batchID: confirmation.batchID, accepted: accepted)
         removeReceiveConfirmation(batchID: confirmation.batchID)
+        NotificationBridge.shared.dismissConfirmation(batchID: confirmation.batchID)
     }
 
     // MARK: - 信任的设备

@@ -52,9 +52,14 @@ class ReceiverService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, MoonStrings.t("文件接收"), NotificationManager.IMPORTANCE_LOW)
         )
-        manager.createNotificationChannel(
-            NotificationChannel(CONFIRM_CHANNEL_ID, MoonStrings.t("接收确认"), NotificationManager.IMPORTANCE_HIGH)
-        )
+        // 确认与完成都要能「浮出来」：只有 IMPORTANCE_HIGH + 真的有声音/震动，
+        // 系统才会给横幅；很多 ROM 在通知静音时只往通知栏塞个图标，等于没提示。
+        // 通道创建后参数就固定了，所以改配置必须换通道 id，否则老设备上不生效。
+        manager.createNotificationChannel(alertChannel(CONFIRM_CHANNEL_ID, MoonStrings.t("接收确认")))
+        manager.createNotificationChannel(alertChannel(DONE_CHANNEL_ID, MoonStrings.t("接收完成")))
+        // 老通道的重要性已经固化，改不动了：删掉它们，免得设置页里出现两条同名项
+        manager.deleteNotificationChannel("macdrop_receive_confirmation")
+        manager.deleteNotificationChannel("macdrop_receive_done")
         startForeground(
             NOTIFICATION_ID,
             buildNotification(0),
@@ -88,6 +93,8 @@ class ReceiverService : Service() {
             // 事件计数比结果文案更可靠：同名文件连发时界面也能立刻刷新
             ReceiverRuntime.markReceived()
             ReceiverRuntime.notifyChanged()
+            // 不在前台时补一条通知：用户能直接看到收完了，点进去就是传输记录
+            if (!ReceiverRuntime.appVisible) showReceivedNotification(entry.name)
         }
         receiver.onStopped = { stopped ->
             synchronized(activeLock) { active.remove(stopped.id) }
@@ -97,7 +104,8 @@ class ReceiverService : Service() {
         }
         receiver.onConfirm = { confirmation ->
             ReceiverRuntime.addConfirmation(confirmation)
-            showConfirmationNotification(confirmation)
+            // 前台交给弹框，后台交给通知；两边都弹等于同一件事提示两遍
+            if (!ReceiverRuntime.appVisible) showConfirmationNotification(confirmation)
             ReceiverRuntime.notifyChanged()
         }
         receiver.onConfirmationResolved = { batchID ->
@@ -167,10 +175,60 @@ class ReceiverService : Service() {
             .setContentText(MoonStrings.f("%d 个文件 · %s", confirmation.fileCount, size))
             .setContentIntent(openIntent)
             .setAutoCancel(true)
+            .setPriority(Notification.PRIORITY_MAX)
+            .setCategory(Notification.CATEGORY_MESSAGE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setSound(android.media.RingtoneManager.getDefaultUri(
+                android.media.RingtoneManager.TYPE_NOTIFICATION
+            ))
+            .setVibrate(VIBRATE_PATTERN)
             .addAction(Notification.Action.Builder(null, MoonStrings.t("拒绝"), reject).build())
             .addAction(Notification.Action.Builder(null, MoonStrings.t("接收"), accept).build())
             .build()
         getSystemService(NotificationManager::class.java).notify(CONFIRM_NOTIFICATION_ID, notification)
+    }
+
+    /** 会发出声音 + 震动的通道：横幅（heads-up）只在这样的通道上出现 */
+    private fun alertChannel(id: String, name: String): NotificationChannel =
+        NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH).apply {
+            description = MoonStrings.t("需要确认或已接收文件时提醒")
+            setSound(
+                android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION),
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            enableVibration(true)
+            vibrationPattern = VIBRATE_PATTERN
+            enableLights(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setShowBadge(true)
+        }
+
+    /** 接收完成的通知：点进去直接落到传输记录，不用再自己找 */
+    private fun showReceivedNotification(name: String) {
+        val openIntent = Intent(this, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_OPEN_HISTORY, true)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val pending = PendingIntent.getActivity(
+            this, 2, openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notification = Notification.Builder(this, DONE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_moondrop)
+            .setContentTitle(MoonStrings.t("接收完成"))
+            .setContentText(MoonStrings.f("已接收：%s", name))
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setPriority(Notification.PRIORITY_HIGH)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setSound(android.media.RingtoneManager.getDefaultUri(
+                android.media.RingtoneManager.TYPE_NOTIFICATION
+            ))
+            .setVibrate(VIBRATE_PATTERN)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(RECEIVED_NOTIFICATION_ID, notification)
     }
 
     private fun confirmationIntent(action: String, batchID: String): Intent =
@@ -353,14 +411,23 @@ class ReceiverService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "macdrop_receive"
-        private const val CONFIRM_CHANNEL_ID = "macdrop_receive_confirmation"
+        private const val CONFIRM_CHANNEL_ID = "macdrop_receive_confirmation_v2"
+        private const val DONE_CHANNEL_ID = "macdrop_receive_done_v2"
+        private val VIBRATE_PATTERN = longArrayOf(0, 260, 160, 260)
         private const val NOTIFICATION_ID = 1
         private const val CONFIRM_NOTIFICATION_ID = 2
+        private const val RECEIVED_NOTIFICATION_ID = 3
         private const val PREFERRED_PORT = 52345
         private const val SERVICE_TYPE = "_macdrop._tcp"
         private const val MAX_REGISTER_ATTEMPTS = 6
         private const val REREGISTER_DELAY_MS = 700L
         private val REGISTER_BACKOFF_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L, 60_000L)
+
+        /** 回到前台后弹框接手，通知就没必要再挂着了 */
+        fun cancelConfirmNotification(context: Context) {
+            context.getSystemService(NotificationManager::class.java)
+                ?.cancel(CONFIRM_NOTIFICATION_ID)
+        }
 
         const val ACTION_READVERTISE = "com.macdrop.mobile.action.READVERTISE"
         const val ACTION_CONFIRM_ACCEPT = "com.macdrop.mobile.action.CONFIRM_ACCEPT"

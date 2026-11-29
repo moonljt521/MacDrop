@@ -180,6 +180,11 @@ enum MoonStrings {
         "连接详情": "Connection",
         "存储位置与常见问题": "Storage & Help",
 
+        // MARK: 通知
+        "接收": "Accept",
+        "拒绝": "Decline",
+        "%d 个文件，共 %@ · 首个：%@": "%d files, %@ in total · first: %@",
+
         // MARK: 信任的设备
         "信任的设备": "Trusted Devices",
         "信任此设备，以后自动接收": "Trust this device and accept automatically",

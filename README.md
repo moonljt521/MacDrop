@@ -28,6 +28,7 @@ Native file transfer between **Mac, iPhone and Android** over the local network.
 - "Sent" and "Received" keep a log, each with a one-tap clear (clearing received deletes ordinary files; media already in the system photo library is kept)
 - Verified delivery: the byte count is checked before a file is handed over
 - Trust a device once and its next sends are accepted automatically, no tap needed (all three platforms; revoke any time from the receiver's settings or menu bar)
+- Outside the foreground the phone switches to notifications: accept or decline right on the notification, and a completion notification opens straight to the transfer history (iOS / Android)
 
 ## How it works
 

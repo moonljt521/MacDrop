@@ -227,17 +227,29 @@ class MainActivity : Activity() {
         // 上次没发出去的剪贴板文件已经没用了，待发送队列不跨启动保留
         ClipboardCapture.cleanup(this)
         handleIncomingIntent(intent)
+        handleOpenHistoryRequest(intent)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+        handleOpenHistoryRequest(intent)
+    }
+
+    /// 「接收完成」通知点进来：直接打开传输记录，省得再去找
+    private fun handleOpenHistoryRequest(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_HISTORY, false) != true) return
+        intent.removeExtra(EXTRA_OPEN_HISTORY)
+        handler.post { if (!isFinishing && !isDestroyed) showHistorySheet() }
     }
 
     override fun onResume() {
         super.onResume()
         screenVisible = true
+        // 前台改用弹框确认，后台挂着的确认通知可以撤了
+        ReceiverRuntime.appVisible = true
+        ReceiverService.cancelConfirmNotification(this)
         SendRuntime.addListener(sendRuntimeListener)
         syncSendRuntime()
         if (ReceiverRuntime.port > 0) startDiscovery(ReceiverRuntime.port)
@@ -265,6 +277,8 @@ class MainActivity : Activity() {
         confirmationDialog?.dismiss()
         super.onPause()
         screenVisible = false
+        // 切后台/锁屏后，确认与结果都改走通知
+        ReceiverRuntime.appVisible = false
         // 选文件时 Activity 会 pause，但发现要继续跑：
         // 否则选完文件立刻发送时设备列表还没恢复，会误报“没有可用设备”。
     }
@@ -1685,6 +1699,13 @@ class MainActivity : Activity() {
         sheet.add(helpBody(MoonStrings.t(
             "接收服务在前台通知里运行，切到后台也能继续接收。关闭电池优化可以减少锁屏后被系统冻结的情况。"
         )))
+        sheet.add(helpHeading(MoonStrings.t("收文件时的通知")))
+        sheet.add(helpBody(MoonStrings.t(
+            "App 不在前台时，有人发文件会弹出带「接收 / 拒绝」的通知，接收完成也会再提醒一次，" +
+                "点完成通知直接进传输记录。\n\n" +
+                "如果只在通知栏看到图标、没有横幅，去系统设置里给 MoonDrop 打开「横幅通知 / 悬浮通知」，" +
+                "并确认没开勿扰模式。"
+        )))
         sheet.add(helpHeading(MoonStrings.t("关于")))
         sheet.add(helpBody(MoonStrings.f(
             "MoonDrop %s · 局域网直连，不经过云端。", version.ifEmpty { "1.6.0" }
@@ -2558,6 +2579,9 @@ class MainActivity : Activity() {
         /** 读取 Wi-Fi 名称需要的位置权限 */
         private const val REQ_LOCATION = 1004
         private const val APK_MIME = "application/vnd.android.package-archive"
+
+        /** 「接收完成」通知带进来的标记：打开传输记录 */
+        const val EXTRA_OPEN_HISTORY = "com.macdrop.mobile.extra.OPEN_HISTORY"
 
         /// 雷达动画的最短展示时长：快网络下扫描转瞬即逝，一闪而过等于没反馈
         private const val MINIMUM_SCAN_MS = 1000L

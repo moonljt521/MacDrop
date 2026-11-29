@@ -119,6 +119,14 @@ object MoonStrings {
         "已接收并存入相册：%s" to "Received and saved to Photos: %s",
         "接收失败" to "Receive Failed",
         "接收完成" to "Received",
+        "接收确认" to "Receive request",
+        "收文件时的通知" to "Notifications",
+        "需要确认或已接收文件时提醒" to "Alerts when a transfer needs your OK or has finished",
+        "App 不在前台时，有人发文件会弹出带「接收 / 拒绝」的通知，接收完成也会再提醒一次，点完成通知直接进传输记录。\n\n如果只在通知栏看到图标、没有横幅，去系统设置里给 MoonDrop 打开「横幅通知 / 悬浮通知」，并确认没开勿扰模式。" to
+            "When MoonDrop is in the background, an incoming transfer pops a notification with Accept / Decline, " +
+            "and a completion notification follows that opens straight to the transfer history.\n\n" +
+            "If you only see a status-bar icon without a banner, allow banners/heads-up notifications for " +
+            "MoonDrop in system settings and make sure Do Not Disturb is off.",
 
         // 本机 / 连接详情
         "重命名本机" to "Rename This Device",
