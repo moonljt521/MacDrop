@@ -730,6 +730,13 @@ struct MoonSettingsSheet: View {
                     } label: {
                         Label(moonT("存储位置与常见问题"), systemImage: "info")
                     }
+
+                    NavigationLink {
+                        TrustedDevicesView()
+                            .environmentObject(model)
+                    } label: {
+                        Label(moonT("信任的设备"), systemImage: "checkmark.shield")
+                    }
                 }
 
                 Section {
@@ -911,6 +918,81 @@ private struct RenameAlert: ViewModifier {
     }
 }
 
+/// 接收确认卡片：文件信息 + 「信任此设备」开关 + 接收 / 拒绝。
+///
+/// 没有用系统 alert 是因为 alert 里放不了 Toggle，而「信任后不再询问」需要这个开关。
+private struct ReceivePromptCard: View {
+    @EnvironmentObject private var model: AppModel
+
+    let request: ReceiveConfirmation
+
+    @State private var trustSender = false
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.4)
+                .ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                Text(moonTF("%@ 请求发送文件", request.senderName))
+                    .font(MoonType.hero)
+                    .foregroundStyle(MoonTheme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text(detail)
+                    .font(MoonType.body)
+                    .foregroundStyle(MoonTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Toggle(isOn: $trustSender) {
+                    Text(moonT("信任此设备，以后自动接收"))
+                        .font(MoonType.label)
+                        .foregroundStyle(MoonTheme.textPrimary)
+                }
+                .tint(MoonTheme.primary)
+                .accessibilityLabel(moonTF("信任 %@，以后它发来的文件会自动接收", request.senderName))
+
+                HStack(spacing: 10) {
+                    Button {
+                        model.resolveReceiveConfirmation(accepted: false)
+                    } label: {
+                        Text(moonT("拒绝"))
+                            .font(MoonType.button)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(MoonTheme.textSecondary)
+
+                    Button {
+                        model.resolveReceiveConfirmation(accepted: true, trustSender: trustSender)
+                    } label: {
+                        Text(moonT("接收"))
+                            .font(MoonType.button)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(MoonTheme.primaryStrong)
+                }
+                .padding(.top, 2)
+            }
+            .padding(20)
+            .frame(maxWidth: 420)
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(MoonTheme.surface)
+                    .shadow(color: Color.black.opacity(0.18), radius: 24, y: 10)
+            )
+            .padding(28)
+        }
+    }
+
+    private var detail: String {
+        let size = ByteCountFormatter.string(fromByteCount: request.totalBytes, countStyle: .file)
+        return request.fileCount > 1
+            ? moonTF("%d 个文件，共 %@\n首个文件：%@", request.fileCount, size, request.firstName)
+            : moonTF("%@\n%@", request.firstName, size)
+    }
+}
+
 private struct ContentDialogs: ViewModifier {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var prefs = MoonPreferences.shared
@@ -924,18 +1006,12 @@ private struct ContentDialogs: ViewModifier {
         // 重命名弹窗放进独立的 ViewModifier，让两个 alert 落在不同视图节点上。
         content
             .modifier(RenameAlert(showing: $showingRename, text: $renameText))
-            .alert(
-                model.receiveConfirmation.map { moonTF("%@ 请求发送文件", $0.senderName) } ?? moonT("接收文件"),
-                isPresented: $model.showingReceiveConfirmation,
-                presenting: model.receiveConfirmation
-            ) { request in
-                Button(moonT("接收")) { model.resolveReceiveConfirmation(accepted: true) }
-                Button(moonT("拒绝"), role: .cancel) { model.resolveReceiveConfirmation(accepted: false) }
-            } message: { request in
-                let size = ByteCountFormatter.string(fromByteCount: request.totalBytes, countStyle: .file)
-                Text(request.fileCount > 1
-                    ? moonTF("%d 个文件，共 %@\n首个文件：%@", request.fileCount, size, request.firstName)
-                    : moonTF("%@\n%@", request.firstName, size))
+            // 接收确认换成自绘卡片：系统 alert 放不下「信任此设备」的开关。
+            .overlay {
+                if model.showingReceiveConfirmation, let request = model.receiveConfirmation {
+                    ReceivePromptCard(request: request)
+                        .id(request.batchID)
+                }
             }
             .confirmationDialog(moonT("发送到哪台设备？"),
                                 isPresented: $model.showingDevicePicker,

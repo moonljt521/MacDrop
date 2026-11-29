@@ -764,6 +764,59 @@ struct SendOptionsSheet: View {
     }
 }
 
+
+// MARK: - 信任的设备
+
+struct TrustedDevicesView: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var prefs = MoonPreferences.shared
+
+    var body: some View {
+        List {
+            Section {
+                Text(moonT("被信任的设备发文件时会直接接收，不再询问。左滑可取消信任。"))
+                    .font(.footnote)
+                    .foregroundStyle(MoonTheme.textSecondary)
+            }
+
+            if model.trustedDevices.isEmpty {
+                Section {
+                    Text(moonT("还没有信任的设备"))
+                        .foregroundStyle(MoonTheme.textSecondary)
+                } footer: {
+                    Text(moonT("收到文件时勾选「信任此设备」，之后就会直接接收"))
+                }
+            } else {
+                Section {
+                    ForEach(model.trustedDevices) { device in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(device.name)
+                                .foregroundStyle(MoonTheme.textPrimary)
+                            Text(moonT("发文件时自动接收"))
+                                .font(MoonType.label)
+                                .foregroundStyle(MoonTheme.textSecondary)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                model.revokeTrust(device)
+                            } label: {
+                                Label(moonT("取消信任"), systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .id(prefs.language)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(MoonTheme.canvas)
+        .navigationTitle(moonT("信任的设备"))
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { model.reloadTrustedDevices() }
+    }
+}
+
 // MARK: - 帮助
 
 struct StorageHelpSheet: View {

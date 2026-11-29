@@ -180,6 +180,20 @@ enum MoonStrings {
         "连接详情": "Connection",
         "存储位置与常见问题": "Storage & Help",
 
+        // MARK: 信任的设备
+        "信任的设备": "Trusted Devices",
+        "信任此设备，以后自动接收": "Trust this device and accept automatically",
+        "信任 %@，以后它发来的文件会自动接收":
+            "Trust %@; files from it will be accepted automatically",
+        "被信任的设备发文件时会直接接收，不再询问。左滑可取消信任。":
+            "Files from trusted devices are accepted without asking. Swipe to stop trusting one.",
+        "还没有信任的设备": "No trusted devices yet",
+        "收到文件时勾选「信任此设备」，之后就会直接接收":
+            "Tick “Trust this device” when receiving to accept its files automatically",
+        "发文件时自动接收": "Accepted automatically",
+        "取消信任": "Stop Trusting",
+        "已取消信任「%@」": "Stopped trusting “%@”",
+
         // MARK: 剪贴板
         "自动捕获剪贴板文本": "Auto-Capture Clipboard Text",
         "剪贴板": "Clipboard",

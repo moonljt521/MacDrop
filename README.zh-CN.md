@@ -6,9 +6,9 @@
 
 | 平台 | 技术栈 | 目录 | 最低系统 | 版本 |
 |---|---|---|---|---|
-| macOS | Swift · AppKit | [`macos/`](macos) | macOS 13 | 1.6.1 |
-| iOS | Swift · SwiftUI · Network.framework | [`ios/`](ios) | iOS 16 | 1.6.1 |
-| Android | Kotlin · 平台原生 API | [`android/`](android) | Android 10（API 29） | 1.6.1 |
+| macOS | Swift · AppKit | [`macos/`](macos) | macOS 13 | 1.6.2 |
+| iOS | Swift · SwiftUI · Network.framework | [`ios/`](ios) | iOS 16 | 1.6.2 |
+| Android | Kotlin · 平台原生 API | [`android/`](android) | Android 10（API 29） | 1.6.2 |
 
 > 产品名是 MoonDrop；代码仓库与局域网协议沿用原来的 `macdrop` 标识（`_macdrop._tcp`、`com.macdrop.*`），以保证已安装的旧版本仍能互通。
 
@@ -27,6 +27,7 @@
 - 收到的图片/视频在相册里只出现一份（iOS 与 Android；Android 的开关决定媒体是否直接落进 MoonDrop 相册目录）
 - 「已发送」「已接收」都有记录，可一键清空（清空已接收会删掉普通文件，已存入系统相册的图片/视频保留）
 - 交付前校验字节数，坏文件不会被当成完整文件
+- 信任某台设备后，它再发文件就直接接收，不再逐次点「接收」（三端都可，接收方的设置/菜单栏里能随时取消信任）
 
 ## 工作原理
 
@@ -43,6 +44,7 @@
 - **兜底** — 组播被屏蔽的网络里可用「扫描局域网设备」直接探测同网段 52345 端口，也可按 IP 手动添加。
 - **传输** — HTTP/1.1 + keep-alive；2 MiB 分块最多 3 路连接并发发送，每块确认后才继续。
 - **完整性** — 接收端比对已写字节数与声明大小，不一致直接拒收。
+- **信任** — 发送端在 `/macdrop/begin` 里带上自己的设备 ID（`fromid`）。接收端记住被信任的 ID，之后的请求直接回 200 建立会话，不再弹确认框；旧版本不发 `fromid`，退回到按设备名判断。
 - **交付** — macOS / iOS 校验通过后移动到目标位置；Android 发布待生效的 `MediaStore` 条目。`MediaStore` 的集合只是同一张表按 MIME 划分的视图（放在 `Download/` 里的 JPG 同样会被图库索引），所以 Android 把图片/视频直接写进 `Pictures/MoonDrop` 或 `Movies/MoonDrop`，不再复制第二份。
 
 ### 接口
@@ -50,7 +52,7 @@
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/macdrop/ping` | 健康检查：设备名、端口与设备类型（`mac` / `phone` / `pad`） |
-| POST | `/macdrop/begin?id=&name=&path=&size=&root=` | 声明传输并创建暂存文件 |
+| POST | `/macdrop/begin?id=&name=&path=&size=&root=&from=&fromid=` | 声明传输并创建暂存文件（`fromid` 是发送方设备 ID，接收端据此识别已信任的设备） |
 | POST | `/macdrop/chunk?id=&offset=` | 追加分块（请求体为原始字节） |
 | POST | `/macdrop/finish?id=` | 校验并交付 |
 | POST | `/macdrop/abort?id=` | 丢弃未完成的传输 |

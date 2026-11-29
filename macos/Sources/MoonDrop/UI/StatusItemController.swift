@@ -127,6 +127,29 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         rename.target = self
         menu.addItem(rename)
 
+        // 被信任的设备发文件时直接接收，这里可以随时取消信任
+        let trusted = TrustedDeviceStore.shared.all
+        let trustRoot = NSMenuItem(title: "信任的设备（\(trusted.count)）", action: nil, keyEquivalent: "")
+        let trustMenu = NSMenu()
+        if trusted.isEmpty {
+            let empty = NSMenuItem(title: "  还没有信任的设备", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            trustMenu.addItem(empty)
+            trustRoot.isEnabled = false
+        } else {
+            for device in trusted {
+                let item = NSMenuItem(title: "  \(device.name)（点按取消信任）",
+                                      action: #selector(removeTrust(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = device.key
+                item.image = NSImage(systemSymbolName: "checkmark.circle",
+                                     accessibilityDescription: nil)
+                trustMenu.addItem(item)
+            }
+        }
+        trustRoot.submenu = trustMenu
+        menu.addItem(trustRoot)
+
         // 通道 C：不依赖拖放
         let sendSel = NSMenuItem(title: "发送 Finder 选中项…",
                                  action: #selector(sendSelectionAction), keyEquivalent: "s")
@@ -245,6 +268,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let advertise = bonjour.isAdvertiseLive ? "广播已上线"
             : "广播未上线（检查「系统设置→隐私与安全性→本地网络」）"
         return "\(address) · \(advertise)"
+    }
+
+    @objc private func removeTrust(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        TrustedDeviceStore.shared.revoke(key: key)
+        rebuildMenu()
     }
 
     @objc private func renameDevice() {

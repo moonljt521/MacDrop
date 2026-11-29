@@ -60,6 +60,23 @@ object MoonStrings {
         "收到的照片自动存入相册" to "Save received photos to Photos automatically",
         "自动捕获剪贴板文本" to "Auto-capture clipboard text",
         "剪贴板" to "Clipboard",
+
+        // 信任设备
+        "信任此设备，以后自动接收" to "Trust this device and accept automatically",
+        "信任 %s，以后它发来的文件会自动接收" to
+            "Trust %s; files from it will be accepted automatically",
+        "信任的设备" to "Trusted devices",
+        "未信任" to "None",
+        "%d 台" to "%d",
+        "被信任的设备发文件时会直接接收，不再询问。点按可取消信任。" to
+            "Files from trusted devices are accepted without asking. Tap one to stop trusting it.",
+        "还没有信任的设备" to "No trusted devices yet",
+        "收到文件时勾选「信任此设备」，之后就会直接接收" to
+            "Tick “Trust this device” when receiving to accept its files automatically",
+        "发文件时自动接收" to "Accepted automatically",
+        "取消信任" to "Stop trusting",
+        "已取消信任「%s」" to "Stopped trusting “%s”",
+        "已信任 %s，自动接收中" to "Trusted %s · receiving automatically",
         "剪贴板里的文本已存成 txt，请选择接收设备" to
             "Clipboard text saved as a .txt file. Choose a device to send to.",
         "手机" to "Phone",

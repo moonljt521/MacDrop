@@ -45,6 +45,7 @@ class TransferClient {
         files: List<OutgoingFile>,
         peer: Peer,
         senderName: String,
+        senderID: String,
         resolver: ContentResolver,
         cacheDir: File,
         onProgress: (Long, Long, String) -> Unit,
@@ -126,7 +127,7 @@ class TransferClient {
                             null
                         }
                         val base = announce(
-                            bases, id, file, root, batchID, senderName, prepared.size, total
+                            bases, id, file, root, batchID, senderName, senderID, prepared.size, total
                         )
                         val session = Session(file, id, base)
                         sessions += session
@@ -225,6 +226,7 @@ class TransferClient {
         root: String?,
         batchID: String,
         senderName: String,
+        senderID: String,
         fileCount: Int,
         batchBytes: Long
     ): String {
@@ -236,10 +238,11 @@ class TransferClient {
             while (baseIndex < bases.size) {
                 val base = bases[baseIndex]
                 try {
-                    when (announceOnce(base, transferID, file, root, batchID, senderName, fileCount, batchBytes)) {
+                    when (announceOnce(base, transferID, file, root, batchID, senderName, senderID, fileCount, batchBytes)) {
                         BeginState.ACCEPTED -> return base
                         BeginState.PENDING -> return awaitAcceptance(
-                            base, transferID, file, root, batchID, senderName, fileCount, batchBytes
+                            base, transferID, file, root, batchID, senderName, senderID,
+                            fileCount, batchBytes
                         )
                         BeginState.BUSY -> {
                             // 对方同时在收的文件太多：等它传完一个文件腾出槽位再重试。
@@ -273,6 +276,7 @@ class TransferClient {
         root: String?,
         batchID: String,
         senderName: String,
+        senderID: String,
         fileCount: Int,
         batchBytes: Long
     ): String {
@@ -280,7 +284,7 @@ class TransferClient {
         var lastError: Exception? = null
         while (System.currentTimeMillis() < deadline) {
             try {
-                when (announceOnce(base, transferID, file, root, batchID, senderName, fileCount, batchBytes)) {
+                when (announceOnce(base, transferID, file, root, batchID, senderName, senderID, fileCount, batchBytes)) {
                     BeginState.ACCEPTED -> return base
                     // 还在等确认（或者对方正忙），继续轮询
                     BeginState.PENDING, BeginState.BUSY -> Unit
@@ -302,6 +306,7 @@ class TransferClient {
         root: String?,
         batchID: String,
         senderName: String,
+        senderID: String,
         fileCount: Int,
         batchBytes: Long
     ): BeginState {
@@ -313,6 +318,8 @@ class TransferClient {
             "root" to (root ?: ""),
             "batch" to batchID,
             "from" to senderName,
+            // 设备 ID 让接收端能长期记住「这台设备已被信任」；旧版接收端会忽略这个参数
+            "fromid" to senderID,
             "files" to fileCount.toString(),
             "bytes" to batchBytes.toString()
         ).joinToString("&") { (key, value) -> "${encode(key)}=${encode(value)}" }

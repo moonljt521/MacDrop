@@ -285,7 +285,13 @@ final class ShareViewController: UIViewController {
         progressView.progress = 0
         statusLabel.text = "准备发送…"
 
-        client.send(files: files, to: peer, senderName: UIDevice.current.name, progress: { [weak self] sent, total, name in
+        // 设备 ID 让接收端能记住「这台设备已被信任」，被信任后不再逐次确认
+        let sharedDefaults = UserDefaults(suiteName: "group.com.macdrop.mobile")
+        let senderID = sharedDefaults?.string(forKey: "com.macdrop.mobile.deviceID")
+            ?? UIDevice.current.identifierForVendor?.uuidString
+            ?? ""
+        client.send(files: files, to: peer, senderName: UIDevice.current.name,
+                    senderID: senderID, progress: { [weak self] sent, total, name in
             DispatchQueue.main.async {
                 guard let self else { return }
                 let fraction = total > 0 ? Double(sent) / Double(total) : 0

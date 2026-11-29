@@ -9,6 +9,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -27,6 +28,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsetsController
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -49,6 +51,7 @@ import com.macdrop.mobile.store.MediaStoreStore
 import com.macdrop.mobile.store.ReceivedEntry
 import com.macdrop.mobile.store.SentRecord
 import com.macdrop.mobile.store.SentStore
+import com.macdrop.mobile.store.TrustStore
 import com.macdrop.mobile.ui.MoonActionButton
 import com.macdrop.mobile.ui.MoonCrescentView
 import com.macdrop.mobile.ui.MoonNearbyDevice
@@ -158,6 +161,12 @@ class MainActivity : Activity() {
     private val sentRecords = mutableListOf<SentRecord>()
     private val receivedItems = mutableListOf<ReceivedEntry>()
     private var receivedRefreshToken = 0
+    /** 已经处理过的接收完成事件数；比结果文案可靠，同名文件连发也不会漏刷新 */
+    private var lastReceivedRevision = 0
+    /** 接收完成后再补几次刷新：部分 ROM 的 MediaStore 索引会晚一两秒 */
+    private var receivedRetryToken = 0
+    /** 已经提示过的一次性消息，避免重复弹 toast */
+    private var lastNotice = ""
 
     private val discoveredPeers = mutableListOf<Peer>()
     private val manualPeers = mutableListOf<Peer>()
@@ -636,6 +645,33 @@ class MainActivity : Activity() {
         sheet.add(batteryRow)
         sheet.add(moonDivider(ui, 44))
 
+        // 信任名单：被信任的设备发文件不再弹确认框，这里可以随时撤销
+        val trusted = TrustStore.list(this)
+        val trustedRow = settingRow(
+            MoonStrings.t("信任的设备"),
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(moonText(
+                    ui,
+                    if (trusted.isEmpty()) MoonStrings.t("未信任")
+                    else MoonStrings.f("%d 台", trusted.size),
+                    MoonType.META,
+                    if (trusted.isEmpty()) c.textTertiary else c.textSecondary
+                ))
+                addView(moonIcon(ui, R.drawable.ic_moon_chevron, 16, c.textTertiary).apply {
+                    setPadding(ui.dp(4), 0, 0, 0)
+                })
+            }
+        ).apply {
+            background = moonRippleBackground(ui, c.textSecondary)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showTrustedDevices() }
+        }
+        sheet.add(trustedRow)
+        sheet.add(moonDivider(ui, 44))
+
         sheet.addAction(R.drawable.ic_moon_link, MoonStrings.t("连接详情")) {
             sheet.dismiss()
             showConnectionDetails()
@@ -646,6 +682,54 @@ class MainActivity : Activity() {
         }
         sheet.show()
         updateBatteryHint()
+    }
+
+    /** 信任的设备名单：点某一行就取消信任，下一次再发就会重新询问 */
+    private fun showTrustedDevices() {
+        val sheet = MoonSheet(this, ui, MoonStrings.t("信任的设备"))
+        sheet.add(
+            moonText(
+                ui,
+                MoonStrings.t("被信任的设备发文件时会直接接收，不再询问。点按可取消信任。"),
+                12f,
+                ui.colors.textSecondary
+            ).apply { setPadding(ui.dp(4), 0, ui.dp(4), ui.dp(8)) }
+        )
+        val host = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        sheet.add(host)
+
+        fun render() {
+            host.removeAllViews()
+            val entries = TrustStore.list(this@MainActivity)
+            if (entries.isEmpty()) {
+                host.addView(moonEmptyState(
+                    ui,
+                    R.drawable.ic_moon_check,
+                    MoonStrings.t("还没有信任的设备"),
+                    MoonStrings.t("收到文件时勾选「信任此设备」，之后就会直接接收")
+                ))
+                return
+            }
+            entries.forEachIndexed { index, entry ->
+                if (index > 0) host.addView(moonDivider(ui, 38))
+                host.addView(moonListRow(
+                    ui,
+                    R.drawable.ic_moon_check_circle,
+                    entry.name,
+                    subtitle = MoonStrings.t("发文件时自动接收"),
+                    trailing = moonText(
+                        ui, MoonStrings.t("取消信任"), MoonType.META, ui.colors.dangerText
+                    ),
+                    onClick = {
+                        TrustStore.revoke(this@MainActivity, entry.key)
+                        toast(MoonStrings.f("已取消信任「%s」", entry.name))
+                        render()
+                    }
+                ))
+            }
+        }
+        render()
+        sheet.show()
     }
 
     /** 设置里的选项行：标题在上，整宽控件在下，沿用弹层现有的字号与留白 */
@@ -743,10 +827,39 @@ class MainActivity : Activity() {
                 error,
                 if (error) MoonStrings.t("接收失败") else MoonStrings.t("接收完成")
             )
+        }
+        // 接收完成用事件计数触发刷新：只看结果文案会在同名文件连发时漏掉，
+        // 传输记录弹框开着的时候尤其明显（要关掉重开才看到新文件）。
+        val revision = ReceiverRuntime.receivedRevision.get()
+        if (revision != lastReceivedRevision) {
+            lastReceivedRevision = revision
             refreshReceived()
+            scheduleReceivedRefreshRetry()
+        }
+        val notice = ReceiverRuntime.notice
+        if (notice.isNotEmpty() && notice != lastNotice) {
+            lastNotice = notice
+            toast(notice)
+            ReceiverRuntime.notice = ""
         }
         refreshTransferUi()
         showNextReceiveConfirmation()
+    }
+
+    /**
+     * 接收完成后再补刷两次。
+     *
+     * 插入 MediaStore 之后立刻查询，个别系统上索引还没跟上，列表会短暂缺这一条；
+     * 之前只能靠用户关掉再打开传输记录才看到。多刷两次即可，代价很小。
+     */
+    private fun scheduleReceivedRefreshRetry() {
+        val token = ++receivedRetryToken
+        for (delay in RECEIVED_REFRESH_RETRY_MS) {
+            handler.postDelayed({
+                if (token != receivedRetryToken || isFinishing || isDestroyed) return@postDelayed
+                refreshReceived()
+            }, delay)
+        }
     }
 
     private fun showNextReceiveConfirmation() {
@@ -765,10 +878,32 @@ class MainActivity : Activity() {
         } else {
             MoonStrings.f("%s\n%s", next.firstName, size)
         }
+        // 信任勾选：勾上后这台设备以后直接发，不再逐次弹框
+        val trustChoice = CheckBox(this).apply {
+            text = MoonStrings.t("信任此设备，以后自动接收")
+            textSize = 13f
+            setTextColor(ui.colors.textSecondary)
+            buttonTintList = ColorStateList(
+                arrayOf(
+                    intArrayOf(android.R.attr.state_checked),
+                    intArrayOf()
+                ),
+                intArrayOf(ui.colors.primaryStrong, ui.colors.textTertiary)
+            )
+            setPadding(ui.dp(20), ui.dp(4), ui.dp(20), 0)
+            minimumHeight = ui.dp(44)
+            contentDescription = MoonStrings.f(
+                "信任 %s，以后它发来的文件会自动接收", next.senderName
+            )
+        }
         confirmationDialog = AlertDialog.Builder(this)
             .setTitle(MoonStrings.f("%s 请求发送文件", next.senderName))
             .setMessage(detail)
+            .setView(trustChoice)
             .setPositiveButton(MoonStrings.t("接收")) { _, _ ->
+                if (trustChoice.isChecked) {
+                    TrustStore.trust(this, next.senderID, next.senderName)
+                }
                 resolveReceiveConfirmation(next.batchID, true)
             }
             .setNegativeButton(MoonStrings.t("拒绝")) { _, _ ->
@@ -2032,16 +2167,26 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed || token != receivedRefreshToken) return@runOnUiThread
+                // 重试刷新可能拿到和上一次一样的列表：这时不重建视图，免得滚动位置被拉回顶部
+                val changed = !sameReceived(items, receivedItems)
                 receivedItems.clear()
                 receivedItems.addAll(items)
                 renderRecentTransfer()
-                if (historySheet?.isShowing == true) {
+                if (historySheet?.isShowing == true && changed) {
                     updateHistoryLabels()
                     if (showReceivedHistory) renderHistory()
                 }
             }
         }
     }
+
+    private fun sameReceived(a: List<ReceivedEntry>, b: List<ReceivedEntry>): Boolean =
+        a.size == b.size && a.indices.all { index ->
+            a[index].uri == b[index].uri &&
+                a[index].name == b[index].name &&
+                a[index].size == b[index].size &&
+                a[index].relativePath == b[index].relativePath
+        }
 
     private fun updateHistoryLabels() {
         if (historySheet?.isShowing != true) return
@@ -2416,5 +2561,8 @@ class MainActivity : Activity() {
 
         /// 雷达动画的最短展示时长：快网络下扫描转瞬即逝，一闪而过等于没反馈
         private const val MINIMUM_SCAN_MS = 1000L
+
+        /// 接收完成后补刷传输记录的时机：等 MediaStore 把新文件索引出来
+        private val RECEIVED_REFRESH_RETRY_MS = longArrayOf(700L, 1800L, 3600L)
     }
 }

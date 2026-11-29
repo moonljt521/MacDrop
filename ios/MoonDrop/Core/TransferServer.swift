@@ -6,6 +6,8 @@ struct ReceiveConfirmation: Identifiable {
     let fileCount: Int
     let totalBytes: Int64
     let firstName: String
+    /// 发送方的设备 ID；旧版本不发，这时只能按名字判断信任
+    let senderID: String?
     var id: String { batchID }
 }
 
@@ -88,6 +90,10 @@ final class TransferServer {
     var onStopped: ((ReceiveStopped) -> Void)?
     var onConfirm: ((ReceiveConfirmation) -> Void)?
     var onConfirmationResolved: ((String) -> Void)?
+    /// 该发送方是否已被信任：信任时不弹确认框，直接接收
+    var isTrusted: ((ReceiveConfirmation) -> Bool)?
+    /// 信任的设备发来文件、被直接接收时通知一次
+    var onAutoAccepted: ((ReceiveConfirmation) -> Void)?
 
     init(deviceName: String, store: FileStore) {
         self.storedName = deviceName
@@ -200,15 +206,25 @@ final class TransferServer {
             senderName: request.query["from"].flatMap { $0.isEmpty ? nil : $0 } ?? "局域网设备",
             fileCount: min(10_000, max(1, Int(request.query["files"] ?? "") ?? 1)),
             totalBytes: max(0, Int64(request.query["bytes"] ?? "") ?? size),
-            firstName: name
+            firstName: name,
+            senderID: request.query["fromid"].flatMap { $0.isEmpty ? nil : $0 }
         )
 
         var response: HTTPServer.Response
         var confirm: ReceiveConfirmation?
+        var autoAccepted: ReceiveConfirmation?
         var started: ReceiveProgress?
         lock.lock()
+        let trusted = batches[batchID] == nil && (isTrusted?(confirmation) ?? false)
         if let batch = batches[batchID], batch.accepted == false {
             response = .failure("对方已拒绝接收", status: 403)
+        } else if trusted {
+            // 已信任的设备：不弹框，直接建会话，发送端第一次 begin 就拿到 200
+            batches[batchID] = Batch(confirmation: confirmation, accepted: true,
+                                     touched: Date(), created: Date())
+            response = createSessionLocked(item)
+            if response.status == 200 { started = ReceiveProgress(id: id, name: name, received: 0, total: size) }
+            autoAccepted = confirmation
         } else if batches[batchID] == nil {
             if pending.count >= Self.maxSessions {
                 response = .failure("等待确认的传输过多", status: 429)
@@ -228,6 +244,7 @@ final class TransferServer {
             if response.status == 200 { started = ReceiveProgress(id: id, name: name, received: 0, total: size) }
         }
         lock.unlock()
+        if let autoAccepted { onAutoAccepted?(autoAccepted) }
         if let confirm { onConfirm?(confirm) }
         if let started { onProgress?(started) }
         return response

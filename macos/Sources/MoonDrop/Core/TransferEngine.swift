@@ -565,6 +565,8 @@ final class TransferEngine {
             .init(name: "root", value: rootName ?? ""),
             .init(name: "batch", value: batchID),
             .init(name: "from", value: Config.shared.deviceName),
+            // 设备 ID 让接收端能记住「这台 Mac 已被信任」，被信任后不再逐次确认
+            .init(name: "fromid", value: Config.shared.deviceID),
             .init(name: "files", value: String(fileCount)),
             .init(name: "bytes", value: String(batchBytes))
         ]

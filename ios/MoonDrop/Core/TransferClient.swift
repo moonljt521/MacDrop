@@ -46,6 +46,7 @@ final class TransferClient {
     func send(files: [OutgoingFile],
               to peer: Peer,
               senderName: String,
+              senderID: String,
               progress: @escaping (_ sent: Int64, _ total: Int64, _ currentFile: String) -> Void,
               completion: @escaping (Result<Void, Error>) -> Void) {
         guard !files.isEmpty else {
@@ -54,7 +55,8 @@ final class TransferClient {
         }
         let task = Task {
             do {
-                try await runTransfer(files: files, to: peer, senderName: senderName, progress: progress)
+                try await runTransfer(files: files, to: peer, senderName: senderName,
+                                      senderID: senderID, progress: progress)
                 completion(.success(()))
             } catch {
                 completion(.failure(error))
@@ -74,6 +76,7 @@ final class TransferClient {
     private func runTransfer(files: [OutgoingFile],
                              to peer: Peer,
                              senderName: String,
+                             senderID: String,
                              progress: @escaping (Int64, Int64, String) -> Void) async throws {
         let bases = ([peer.host] + peer.alternatives).map { "http://\(Self.formatHost($0)):\(peer.port)" }
         let total = files.reduce(Int64(0)) { $0 + $1.size }
@@ -98,7 +101,8 @@ final class TransferClient {
                         ? String(file.relativePath.split(separator: "/").first ?? "") : nil
                     let base = try await Self.announce(
                         bases: bases, transferID: transferID, file: file, rootName: rootName,
-                        batchID: batchID, senderName: senderName, fileCount: files.count, batchBytes: total
+                        batchID: batchID, senderName: senderName, senderID: senderID,
+                        fileCount: files.count, batchBytes: total
                     )
                     let session = Session(file: file, transferID: transferID, base: base)
                     sessions.append(session)
@@ -175,7 +179,8 @@ final class TransferClient {
     }
 
     private static func announce(bases: [String], transferID: String, file: OutgoingFile, rootName: String?,
-                                 batchID: String, senderName: String, fileCount: Int, batchBytes: Int64) async throws -> String {
+                                 batchID: String, senderName: String, senderID: String,
+                                 fileCount: Int, batchBytes: Int64) async throws -> String {
         var lastError: Error = URLError(.badURL)
         var firstError: Error?
         // 对方忙（同时在收的文件太多）时的等待上限
@@ -189,14 +194,14 @@ final class TransferClient {
                 do {
                     let state = try await announceOnce(baseURL: base, transferID: transferID, file: file,
                                                        rootName: rootName, batchID: batchID, senderName: senderName,
-                                                       fileCount: fileCount, batchBytes: batchBytes)
+                                                       senderID: senderID, fileCount: fileCount, batchBytes: batchBytes)
                     switch state {
                     case .accepted:
                         return base
                     case .pending:
                         return try await awaitAcceptance(baseURL: base, transferID: transferID, file: file,
                                                          rootName: rootName, batchID: batchID, senderName: senderName,
-                                                         fileCount: fileCount, batchBytes: batchBytes)
+                                                         senderID: senderID, fileCount: fileCount, batchBytes: batchBytes)
                     case .busy:
                         // 对方同时在收的文件太多：等它传完一个文件腾出槽位再重试。
                         // 本批只建了 4 个会话（远小于对方上限 8），
@@ -228,13 +233,14 @@ final class TransferClient {
     }
 
     private static func awaitAcceptance(baseURL: String, transferID: String, file: OutgoingFile, rootName: String?,
-                                        batchID: String, senderName: String, fileCount: Int, batchBytes: Int64) async throws -> String {
+                                        batchID: String, senderName: String, senderID: String,
+                                        fileCount: Int, batchBytes: Int64) async throws -> String {
         let deadline = Date().addingTimeInterval(confirmTimeout)
         while Date() < deadline {
             try Task.checkCancellation()
             let state = try await announceOnce(baseURL: baseURL, transferID: transferID, file: file,
                                                 rootName: rootName, batchID: batchID, senderName: senderName,
-                                                fileCount: fileCount, batchBytes: batchBytes)
+                                                senderID: senderID, fileCount: fileCount, batchBytes: batchBytes)
             switch state {
             case .accepted:
                 return baseURL
@@ -247,7 +253,8 @@ final class TransferClient {
     }
 
     private static func announceOnce(baseURL: String, transferID: String, file: OutgoingFile, rootName: String?,
-                                     batchID: String, senderName: String, fileCount: Int, batchBytes: Int64) async throws -> BeginState {
+                                     batchID: String, senderName: String, senderID: String,
+                                     fileCount: Int, batchBytes: Int64) async throws -> BeginState {
         var components = URLComponents(string: "\(baseURL)/macdrop/begin")
         components?.queryItems = [
             URLQueryItem(name: "id", value: transferID),
@@ -257,6 +264,8 @@ final class TransferClient {
             URLQueryItem(name: "root", value: rootName ?? ""),
             URLQueryItem(name: "batch", value: batchID),
             URLQueryItem(name: "from", value: senderName),
+            // 设备 ID 让接收端能长期记住「这台设备已被信任」；旧版接收端会忽略这个参数
+            URLQueryItem(name: "fromid", value: senderID),
             URLQueryItem(name: "files", value: String(fileCount)),
             URLQueryItem(name: "bytes", value: String(batchBytes))
         ]

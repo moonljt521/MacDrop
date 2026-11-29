@@ -70,6 +70,73 @@ struct ReceivedItem: Identifiable, Hashable {
     var modified: Date
 }
 
+// MARK: - 信任的设备
+
+/// 信任的设备：被信任的一方发文件过来不再弹确认框，直接接收。
+struct TrustedDevice: Identifiable, Codable, Hashable {
+    let key: String
+    let name: String
+
+    var id: String { key }
+}
+
+/// 信任名单的存储。
+///
+/// 键优先用对方自报的设备 ID（begin 请求里的 fromid），旧版本不发 ID 时退回按设备名记，
+/// 这样对端没升级也能先按名字信任。名字改了会失去信任，方向是安全的。
+final class TrustedDeviceStore {
+
+    static let shared = TrustedDeviceStore()
+
+    private static let storageKey = "com.macdrop.mobile.trustedDevices"
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    static func key(deviceID: String?, senderName: String) -> String {
+        let trimmedID = (deviceID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedID.isEmpty { return "id:\(trimmedID)" }
+        return "name:" + senderName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    var all: [TrustedDevice] {
+        load().sorted { $0.name.localizedLowercase < $1.name.localizedLowercase }
+    }
+
+    func isTrusted(deviceID: String?, senderName: String) -> Bool {
+        let key = Self.key(deviceID: deviceID, senderName: senderName)
+        return load().contains { $0.key == key }
+    }
+
+    func trust(deviceID: String?, senderName: String) {
+        let key = Self.key(deviceID: deviceID, senderName: senderName)
+        let trimmed = senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmed.isEmpty ? moonT("局域网设备") : trimmed
+        var items = load().filter { $0.key != key }
+        items.append(TrustedDevice(key: key, name: name))
+        save(items)
+    }
+
+    func revoke(key: String) {
+        save(load().filter { $0.key != key })
+    }
+
+    private func load() -> [TrustedDevice] {
+        guard let data = defaults.data(forKey: Self.storageKey),
+              let items = try? JSONDecoder().decode([TrustedDevice].self, from: data)
+        else { return [] }
+        return items
+    }
+
+    private func save(_ items: [TrustedDevice]) {
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        defaults.set(data, forKey: Self.storageKey)
+    }
+}
+
 enum MobileLog {
     static func write(_ message: String) {
         NSLog("[MoonDropMobile] %@", message)

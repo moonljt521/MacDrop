@@ -6,9 +6,9 @@ Native file transfer between **Mac, iPhone and Android** over the local network.
 
 | Platform | Stack | Directory | Minimum OS | Version |
 |---|---|---|---|---|
-| macOS | Swift · AppKit | [`macos/`](macos) | macOS 13 | 1.6.1 |
-| iOS | Swift · SwiftUI · Network.framework | [`ios/`](ios) | iOS 16 | 1.6.1 |
-| Android | Kotlin · platform APIs | [`android/`](android) | Android 10 (API 29) | 1.6.1 |
+| macOS | Swift · AppKit | [`macos/`](macos) | macOS 13 | 1.6.2 |
+| iOS | Swift · SwiftUI · Network.framework | [`ios/`](ios) | iOS 16 | 1.6.2 |
+| Android | Kotlin · platform APIs | [`android/`](android) | Android 10 (API 29) | 1.6.2 |
 
 > The product is MoonDrop; the repository and the LAN protocol keep their original `macdrop` identifiers (`_macdrop._tcp`, `com.macdrop.*`) so existing installs stay compatible.
 
@@ -27,6 +27,7 @@ Native file transfer between **Mac, iPhone and Android** over the local network.
 - Received photos and videos are saved exactly once — no duplicate gallery entries (iOS and Android; Android's toggle chooses whether media goes straight into the MoonDrop album directory)
 - "Sent" and "Received" keep a log, each with a one-tap clear (clearing received deletes ordinary files; media already in the system photo library is kept)
 - Verified delivery: the byte count is checked before a file is handed over
+- Trust a device once and its next sends are accepted automatically, no tap needed (all three platforms; revoke any time from the receiver's settings or menu bar)
 
 ## How it works
 
@@ -43,6 +44,7 @@ Sender                                  Receiver
 - **Fallback** — if the network drops multicast, *Scan the LAN* probes port `52345` across the local /24 and adds whatever answers; manual entry by IP also works.
 - **Transfer** — HTTP/1.1 with keep-alive; 2 MiB chunks travel over up to 3 parallel connections, each acknowledged before the next one starts.
 - **Integrity** — the receiver compares the written byte count with the announced size and rejects mismatches.
+- **Trust** — senders include their device ID (`fromid`) in `/macdrop/begin`. A receiver that remembers a trusted ID answers 200 straight away and skips the confirmation prompt; senders that don't send `fromid` fall back to matching the device name.
 - **Delivery** — macOS and iOS move a verified file into place; Android publishes a pending `MediaStore` entry. MediaStore collections are MIME-based views of one table, so Android writes images/videos straight into `Pictures/MoonDrop` or `Movies/MoonDrop` instead of saving a second copy (a JPG in `Download/` is still indexed by gallery apps).
 
 ### Endpoints
@@ -50,7 +52,7 @@ Sender                                  Receiver
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/macdrop/ping` | Health check: device name, port and device type (`mac` / `phone` / `pad`) |
-| POST | `/macdrop/begin?id=&name=&path=&size=&root=` | Announce a transfer, create the staging file |
+| POST | `/macdrop/begin?id=&name=&path=&size=&root=&from=&fromid=` | Announce a transfer, create the staging file (`fromid` is the sender's device ID, used to recognise trusted devices) |
 | POST | `/macdrop/chunk?id=&offset=` | Append a chunk (raw body) |
 | POST | `/macdrop/finish?id=` | Verify and deliver |
 | POST | `/macdrop/abort?id=` | Discard an incomplete transfer |

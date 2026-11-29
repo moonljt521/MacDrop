@@ -71,6 +71,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var receiveText = ""
     @Published var receiveConfirmation: ReceiveConfirmation?
     @Published var showingReceiveConfirmation = false
+    /// 信任的设备名单（被信任的设备发文件时直接接收）
+    @Published private(set) var trustedDevices: [TrustedDevice] = []
 
     @Published private(set) var received: [ReceivedItem] = []
     @Published private(set) var sentRecords: [SentRecord] = []
@@ -167,11 +169,28 @@ final class AppModel: ObservableObject {
         server.onConfirmationResolved = { [weak self] batchID in
             Task { @MainActor in self?.removeReceiveConfirmation(batchID: batchID) }
         }
+        // 信任过的设备不再逐次确认：手机这一端只负责接收，名单只在本机维护
+        server.isTrusted = { confirmation in
+            TrustedDeviceStore.shared.isTrusted(deviceID: confirmation.senderID,
+                                                senderName: confirmation.senderName)
+        }
+        server.onAutoAccepted = { [weak self] confirmation in
+            MobileLog.write("已信任 \(confirmation.senderName)，自动接收")
+            Task { @MainActor in
+                guard let self else { return }
+                if self.receiveConfirmation?.batchID == confirmation.batchID {
+                    // 同一个批次已经被信任名单接管，别再弹框
+                    self.receiveConfirmation = nil
+                    self.showingReceiveConfirmation = false
+                }
+            }
+        }
     }
 
     func start() {
         guard !started else { return }
         started = true
+        reloadTrustedDevices()
 
         server.start(preferredPort: 52345) { [weak self] result in
             Task { @MainActor in
@@ -687,7 +706,8 @@ final class AppModel: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
         beginSendBackgroundTask()
 
-        client.send(files: files, to: peer, senderName: deviceName, progress: { [weak self] sent, total, name in
+        client.send(files: files, to: peer, senderName: deviceName, senderID: deviceID,
+                    progress: { [weak self] sent, total, name in
             Task { @MainActor in
                 guard let self else { return }
                 // 并发时回调可能乱序到达，进度只增不减
@@ -838,14 +858,32 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func resolveReceiveConfirmation(accepted: Bool) {
+    func resolveReceiveConfirmation(accepted: Bool, trustSender: Bool = false) {
         guard let confirmation = receiveConfirmation else {
             MobileLog.write("确认失败：当前没有待处理请求")
             return
         }
-        MobileLog.write("用户选择 accepted=\(accepted) batch=\(confirmation.batchID.prefix(8))")
+        MobileLog.write("用户选择 accepted=\(accepted) trust=\(trustSender) batch=\(confirmation.batchID.prefix(8))")
+        if accepted && trustSender {
+            TrustedDeviceStore.shared.trust(deviceID: confirmation.senderID,
+                                            senderName: confirmation.senderName)
+            reloadTrustedDevices()
+        }
         server.resolveConfirmation(batchID: confirmation.batchID, accepted: accepted)
         removeReceiveConfirmation(batchID: confirmation.batchID)
+    }
+
+    // MARK: - 信任的设备
+
+    func reloadTrustedDevices() {
+        trustedDevices = TrustedDeviceStore.shared.all
+    }
+
+    func revokeTrust(_ device: TrustedDevice) {
+        TrustedDeviceStore.shared.revoke(key: device.key)
+        reloadTrustedDevices()
+        resultText = moonTF("已取消信任「%@」", device.name)
+        resultIsError = false
     }
 
     func cancelSending() {

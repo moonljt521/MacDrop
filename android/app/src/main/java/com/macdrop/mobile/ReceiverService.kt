@@ -18,6 +18,7 @@ import com.macdrop.mobile.net.ReceiverRuntime
 import com.macdrop.mobile.net.ReceiverServer
 import com.macdrop.mobile.store.GallerySettings
 import com.macdrop.mobile.store.MediaStoreStore
+import com.macdrop.mobile.store.TrustStore
 import com.macdrop.mobile.ui.MoonPrefs
 import com.macdrop.mobile.ui.MoonStrings
 
@@ -63,6 +64,15 @@ class ReceiverService : Service() {
         val store = MediaStoreStore(this)
         store.cleanupStaging()
         val receiver = ReceiverServer(store, DeviceIdentity.name(this), DeviceIdentity.type(this))
+        // 信任过的设备不再逐次确认：手机这一端只负责接收，所以名单只在本机维护
+        receiver.isTrusted = { confirmation ->
+            TrustStore.isTrusted(this, confirmation.senderID, confirmation.senderName)
+        }
+        receiver.onAutoAccepted = { confirmation ->
+            MobileLog.write("已信任 ${confirmation.senderName}，自动接收")
+            ReceiverRuntime.notice = MoonStrings.f("已信任 %s，自动接收中", confirmation.senderName)
+            ReceiverRuntime.notifyChanged()
+        }
         receiver.onProgress = { progress ->
             synchronized(activeLock) { active[progress.id] = progress }
             publishReceiveState()
@@ -75,6 +85,8 @@ class ReceiverService : Service() {
             } else {
                 MoonStrings.f("已接收：%s", entry.name)
             }
+            // 事件计数比结果文案更可靠：同名文件连发时界面也能立刻刷新
+            ReceiverRuntime.markReceived()
             ReceiverRuntime.notifyChanged()
         }
         receiver.onStopped = { stopped ->

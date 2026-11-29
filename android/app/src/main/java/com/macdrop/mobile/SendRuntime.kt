@@ -44,6 +44,7 @@ object SendRuntime {
             files = files,
             peer = peer,
             senderName = DeviceIdentity.name(appContext),
+            senderID = DeviceIdentity.id(appContext),
             resolver = appContext.contentResolver,
             cacheDir = appContext.cacheDir,
             onProgress = { sent, total, name ->

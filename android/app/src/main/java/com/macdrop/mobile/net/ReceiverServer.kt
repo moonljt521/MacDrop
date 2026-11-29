@@ -14,7 +14,9 @@ data class ReceiveConfirmation(
     val senderName: String,
     val fileCount: Int,
     val totalBytes: Long,
-    val firstName: String
+    val firstName: String,
+    /** 发送方的设备 ID；旧版本不发，这时只能按名字判断信任 */
+    val senderID: String? = null
 )
 
 data class ReceiveProgress(val id: String, val name: String, val received: Long, val total: Long)
@@ -67,6 +69,10 @@ class ReceiverServer(
     var onStopped: ((ReceiveStopped) -> Unit)? = null
     var onConfirm: ((ReceiveConfirmation) -> Unit)? = null
     var onConfirmationResolved: ((String) -> Unit)? = null
+    /** 该发送方是否已被信任：信任时不弹确认框，直接接收 */
+    var isTrusted: ((ReceiveConfirmation) -> Boolean)? = null
+    /** 信任的设备发来文件、被直接接收时通知一次 */
+    var onAutoAccepted: ((ReceiveConfirmation) -> Unit)? = null
     var port: Int = 0
         private set
 
@@ -132,15 +138,27 @@ class ReceiverServer(
             senderName = request.query["from"]?.ifBlank { "局域网设备" } ?: "局域网设备",
             fileCount = request.query["files"]?.toIntOrNull()?.coerceIn(1, 10_000) ?: 1,
             totalBytes = request.query["bytes"]?.toLongOrNull()?.coerceAtLeast(0L) ?: total,
-            firstName = name
+            firstName = name,
+            senderID = request.query["fromid"]?.ifBlank { null }
         )
         var response: HttpServer.Response
         var confirm: ReceiveConfirmation? = null
+        var autoAccepted: ReceiveConfirmation? = null
         var started: ReceiveProgress? = null
         synchronized(lock) {
             val batch = batches[batchID]
+            val trusted = batch == null && isTrusted?.invoke(confirmation) == true
             when {
                 batch?.accepted == false -> response = HttpServer.Response.text("对方已拒绝接收", 403)
+                trusted -> {
+                    // 已信任的设备：不弹框，直接建会话，发送端第一次 begin 就拿到 200
+                    val now = System.currentTimeMillis()
+                    batches[batchID] = Batch(confirmation, true, now, now)
+                    response = createSessionLocked(begin).also { result ->
+                        if (result.status == 200) started = ReceiveProgress(id, name, 0, total)
+                    }
+                    autoAccepted = confirmation
+                }
                 batch == null -> {
                     if (pending.size >= MAX_SESSIONS) {
                         response = HttpServer.Response.text("等待确认的传输过多", 429)
@@ -162,6 +180,7 @@ class ReceiverServer(
                 }
             }
         }
+        autoAccepted?.let { onAutoAccepted?.invoke(it) }
         confirm?.let { onConfirm?.invoke(it) }
         started?.let { onProgress?.invoke(it) }
         return response

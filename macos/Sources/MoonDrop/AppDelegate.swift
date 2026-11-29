@@ -27,6 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var fileCount: Int
         var totalBytes: Int64
         var firstName: String
+        /// 发送方的设备 ID；旧版本不发，这时只能按名字判断信任
+        var senderID: String?
     }
 
     private struct Batch {
@@ -375,7 +377,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             senderName: req.query["from"].flatMap { $0.isEmpty ? nil : $0 } ?? "局域网设备",
             fileCount: min(10_000, max(1, Int(req.query["files"] ?? "") ?? 1)),
             totalBytes: max(0, Int64(req.query["bytes"] ?? "") ?? size),
-            firstName: name
+            firstName: name,
+            senderID: req.query["fromid"].flatMap { $0.isEmpty ? nil : $0 }
         )
 
         stateLock.lock()
@@ -388,6 +391,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .failure("对方已拒绝接收", status: 403)
         }
         if batches[batchID] == nil {
+            // 已信任的设备：不弹框，直接建会话，发送端第一次 begin 就拿到 200
+            if TrustedDeviceStore.shared.isTrusted(deviceID: confirmation.senderID,
+                                                   senderName: confirmation.senderName) {
+                batches[batchID] = Batch(confirmation: confirmation, accepted: true,
+                                         touched: Date(), created: Date())
+                let response = createReceiveLocked(item)
+                stateLock.unlock()
+                Logger.write("已信任 \(confirmation.senderName)，自动接收")
+                return response
+            }
             guard pendingBegins.count < 8 else {
                 stateLock.unlock()
                 return .failure("等待确认的传输过多", status: 429)
@@ -467,10 +480,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = confirmation.fileCount > 1
             ? "\(confirmation.fileCount) 个文件，共 \(size)\n首个文件：\(confirmation.firstName)"
             : "\(confirmation.firstName)\n\(size)"
+        let trustBox = NSButton(checkboxWithTitle: "信任此设备，以后自动接收",
+                                target: nil, action: nil)
+        trustBox.state = .off
+        trustBox.sizeToFit()
+        let accessory = NSView(frame: NSRect(x: 0, y: 0,
+                                             width: max(320, trustBox.frame.width + 8),
+                                             height: trustBox.frame.height + 12))
+        trustBox.setFrameOrigin(NSPoint(x: 0, y: 6))
+        accessory.addSubview(trustBox)
+        alert.accessoryView = accessory
         alert.addButton(withTitle: "接收")
         alert.addButton(withTitle: "拒绝")
         NSApp.activate(ignoringOtherApps: true)
         let accepted = alert.runModal() == .alertFirstButtonReturn
+        if accepted && trustBox.state == .on {
+            TrustedDeviceStore.shared.trust(deviceID: confirmation.senderID,
+                                            senderName: confirmation.senderName)
+            Logger.write("已信任 \(confirmation.senderName)")
+        }
         resolveBatch(batchID: confirmation.batchID, accepted: accepted)
         confirmationQueue.removeFirst()
         showingConfirmation = false
