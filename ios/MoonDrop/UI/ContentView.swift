@@ -261,14 +261,19 @@ struct ContentView: View {
                         detail: model.sendText.isEmpty ? moonT("准备发送…") : model.sendText,
                         large: model.sendLargeFile
                     ))
-                    MoonTextAction(title: moonT("取消发送"), enabled: true) { model.cancelSending() }
+                    MoonTextAction(title: model.sendCancelling ? moonT("正在取消…") : moonT("取消发送"),
+                                   enabled: !model.sendCancelling) { model.cancelSending() }
                         .padding(.bottom, 16)
                 }
             } else if model.receiving {
-                MoonTransferCard(mode: .receiving(
-                    progress: model.receiveProgress,
-                    detail: model.receiveText.isEmpty ? moonT("接收中…") : model.receiveText
-                ))
+                VStack(spacing: 0) {
+                    MoonTransferCard(mode: .receiving(
+                        progress: model.receiveProgress,
+                        detail: model.receiveText.isEmpty ? moonT("接收中…") : model.receiveText
+                    ))
+                    MoonTextAction(title: moonT("取消接收"), enabled: true) { model.cancelReceiving() }
+                        .padding(.bottom, 16)
+                }
             } else if !model.resultText.isEmpty {
                 MoonTransferCard(mode: .finished(detail: model.resultText, isError: model.resultIsError))
             } else if model.pendingCount > 0 {

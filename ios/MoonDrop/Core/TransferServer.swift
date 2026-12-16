@@ -48,15 +48,17 @@ final class TransferServer {
     private final class Entry {
         let url: URL
         let meta: Meta
+        let batchID: String
         let lock = NSLock()
         var offsets: Set<Int64> = []
         var receivedBytes: Int64 = 0
         var lastPercent = -1
         var lastActivity = Date()
 
-        init(url: URL, meta: Meta) {
+        init(url: URL, meta: Meta, batchID: String) {
             self.url = url
             self.meta = meta
+            self.batchID = batchID
         }
     }
 
@@ -65,6 +67,9 @@ final class TransferServer {
     private var staging: [String: Entry] = [:]
     private var pending: [String: Begin] = [:]
     private var batches: [String: Batch] = [:]
+    /// 接收端主动取消后的传输 / 批次：后续请求返回 410
+    private var cancelledTransfers: [String: Date] = [:]
+    private var cancelledBatches: [String: Date] = [:]
     private let lock = NSLock()
     private var lastError: Error?
     private var watchdog: DispatchSourceTimer?
@@ -136,6 +141,26 @@ final class TransferServer {
         batches[batchID] = batch
         lock.unlock()
         onConfirmationResolved?(batchID)
+    }
+
+    /// 用户取消当前所有接收：删暂存、标记 410、通知界面
+    func cancelActiveReceives() {
+        var entries: [(String, Entry)] = []
+        lock.lock()
+        let now = Date()
+        for (id, entry) in staging {
+            cancelledTransfers[id] = now
+            cancelledBatches[entry.batchID] = now
+            entries.append((id, entry))
+        }
+        staging.removeAll()
+        lock.unlock()
+        guard !entries.isEmpty else { return }
+        for (_, entry) in entries { store.discardStaging(entry.url) }
+        MobileLog.write("用户取消接收（\(entries.count) 个文件）")
+        for (id, entry) in entries {
+            onStopped?(ReceiveStopped(id: id, name: entry.meta.name, reason: "已取消接收"))
+        }
     }
 
     private func attempt(port: UInt16, completion: @escaping (Bool) -> Void) {
@@ -215,6 +240,10 @@ final class TransferServer {
         var autoAccepted: ReceiveConfirmation?
         var started: ReceiveProgress?
         lock.lock()
+        if cancelledBatches[batchID] != nil || cancelledTransfers[id] != nil {
+            lock.unlock()
+            return .failure("接收方已取消接收", status: 410)
+        }
         let trusted = batches[batchID] == nil && (isTrusted?(confirmation) ?? false)
         if let batch = batches[batchID], batch.accepted == false {
             response = .failure("对方已拒绝接收", status: 403)
@@ -258,7 +287,7 @@ final class TransferServer {
         }
         do {
             let url = try store.allocateStaging(transferID: begin.id, fileName: begin.meta.name)
-            staging[begin.id] = Entry(url: url, meta: begin.meta)
+            staging[begin.id] = Entry(url: url, meta: begin.meta, batchID: begin.batchID)
             pending.removeValue(forKey: begin.id)
             MobileLog.write("开始接收 \(begin.meta.name)（\(begin.meta.total) 字节）")
             return .json(["ok": true])
@@ -272,8 +301,10 @@ final class TransferServer {
             return .failure("缺少参数")
         }
         lock.lock()
+        let cancelled = cancelledTransfers[id] != nil
         let entry = staging[id]
         lock.unlock()
+        if cancelled { return .failure("接收方已取消接收", status: 410) }
         guard let entry else { return .failure("未知传输 ID", status: 404) }
         entry.lock.lock()
         defer { entry.lock.unlock() }
@@ -307,6 +338,10 @@ final class TransferServer {
     private func finish(_ request: HTTPServer.Request) -> HTTPServer.Response {
         guard let id = request.query["id"] else { return .failure("缺少参数") }
         lock.lock()
+        if cancelledTransfers[id] != nil {
+            lock.unlock()
+            return .failure("接收方已取消接收", status: 410)
+        }
         let entry = staging.removeValue(forKey: id)
         lock.unlock()
         guard let entry else { return .failure("未知传输 ID", status: 404) }
@@ -375,6 +410,9 @@ final class TransferServer {
         batches = batches.filter { _, batch in
             batch.accepted == nil || now.timeIntervalSince(batch.created) < Self.batchRetention
         }
+        let cancelDeadline = now.addingTimeInterval(-Self.cancelRetention)
+        cancelledTransfers = cancelledTransfers.filter { $0.value >= cancelDeadline }
+        cancelledBatches = cancelledBatches.filter { $0.value >= cancelDeadline }
         lock.unlock()
         stopped.forEach { onStopped?($0) }
         expired.forEach { onConfirmationResolved?($0) }
@@ -392,4 +430,5 @@ final class TransferServer {
     /// 兜底上限：发送端一直轮询但没人处理，也不能无限挂着
     private static let confirmHardLimit: TimeInterval = 600
     private static let batchRetention: TimeInterval = 600
+    private static let cancelRetention: TimeInterval = 120
 }

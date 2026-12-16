@@ -26,6 +26,77 @@ struct TransferProgress {
     }
 }
 
+/// 一次发送的控制句柄：调用 cancel() 立即中断并通知接收端清理会话。
+final class SendHandle {
+    fileprivate let control: SendControl
+
+    fileprivate init(control: SendControl) {
+        self.control = control
+    }
+
+    func cancel() {
+        control.cancel()
+    }
+}
+
+/// 单次发送的取消状态：记录在途的 URLSessionTask，取消时一并取消。
+final class SendControl {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var completed = false
+    private var tasks: [URLSessionTask] = []
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    /// 登记一个在途任务；若已取消则立刻取消该任务并返回 false。
+    func register(_ task: URLSessionTask) -> Bool {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            task.cancel()
+            return false
+        }
+        tasks.append(task)
+        lock.unlock()
+        return true
+    }
+
+    func unregister(_ task: URLSessionTask) {
+        lock.lock()
+        tasks.removeAll { $0 === task }
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        let active = tasks
+        tasks.removeAll()
+        lock.unlock()
+        for task in active { task.cancel() }
+    }
+
+    /// 保证完成回调只触发一次
+    func finishOnce(_ body: () -> Void) {
+        lock.lock()
+        if completed {
+            lock.unlock()
+            return
+        }
+        completed = true
+        lock.unlock()
+        body()
+    }
+}
+
 /// 负责：接收端落盘 + 发送端推送。
 final class TransferEngine {
 
@@ -136,10 +207,13 @@ final class TransferEngine {
 
     /// 把一批文件推送到对端：先为每个文件建会话，再分块并发发送。
     /// 分块自带偏移，接收端按偏移随机写，所以同一文件的块可以乱序到达。
+    @discardableResult
     func send(items: [FileItem],
               to peer: Peer,
               progress: @escaping (TransferProgress) -> Void,
-              completion: @escaping (Result<Void, Error>) -> Void) {
+              completion: @escaping (Result<Void, Error>) -> Void) -> SendHandle {
+        let control = SendControl()
+        let handle = SendHandle(control: control)
 
         // 首选地址（局域网 IP）连不通时，依次尝试同一台设备的其它地址
         let bases = ([peer.host] + peer.alternatives).map {
@@ -148,6 +222,12 @@ final class TransferEngine {
         let total = items.reduce(Int64(0)) { $0 + $1.size }
         let batchID = UUID().uuidString
         let tracker = SendProgressTracker()
+
+        func finish(_ result: Result<Void, Error>) {
+            control.finishOnce {
+                completion(result)
+            }
+        }
 
         var initial = TransferProgress()
         initial.totalBytes = total
@@ -167,10 +247,19 @@ final class TransferEngine {
             }
         }
 
-        // 已建立的所有会话；中途失败时统一 abort，不给接收端留下占位的会话
+        // 已建立的所有会话；中途失败或用户取消时统一 abort，不给接收端留下占位的会话
+        let openedLock = NSLock()
         var opened: [SendSession] = []
+        func remember(_ session: SendSession) {
+            openedLock.lock()
+            opened.append(session)
+            openedLock.unlock()
+        }
         func abortAll() {
-            for session in opened { TransferEngine.abort(transferID: session.transferID, baseURL: session.base) }
+            openedLock.lock()
+            let sessions = opened
+            openedLock.unlock()
+            for session in sessions { TransferEngine.abort(transferID: session.transferID, baseURL: session.base) }
         }
 
         var nextIndex = 0
@@ -179,6 +268,11 @@ final class TransferEngine {
         func announceWave(_ wave: [FileItem], onReady: @escaping ([SendSession]) -> Void) {
             var waveSessions: [SendSession] = []
             func step(_ index: Int) {
+                guard !control.isCancelled else {
+                    abortAll()
+                    finish(.failure(TransferEngine.cancelledError()))
+                    return
+                }
                 guard index < wave.count else { onReady(waveSessions); return }
                 let item = wave[index]
                 let transferID = UUID().uuidString
@@ -189,15 +283,21 @@ final class TransferEngine {
 
                 announce(bases: bases, transferID: transferID, fileName: item.url.lastPathComponent,
                          relPath: item.relativePath, total: item.size, rootName: rootName,
-                         batchID: batchID, fileCount: items.count, batchBytes: total) { result in
+                         batchID: batchID, fileCount: items.count, batchBytes: total,
+                         control: control) { result in
+                    if control.isCancelled {
+                        abortAll()
+                        finish(.failure(TransferEngine.cancelledError()))
+                        return
+                    }
                     switch result {
                     case .failure(let error):
                         NSLog("[MoonDrop] 发送失败 \(item.url.lastPathComponent): \(error)")
                         abortAll()
-                        completion(.failure(error))
+                        finish(.failure(error))
                     case .success(let base):
                         let session = SendSession(item: item, transferID: transferID, base: base)
-                        opened.append(session)
+                        remember(session)
                         waveSessions.append(session)
                         step(index + 1)
                     }
@@ -209,22 +309,37 @@ final class TransferEngine {
         /// 一批一批地发：每批先建会话，再把这批文件传完
         /// （每个文件 finish 后接收端就会释放它的会话槽位）
         func sendWave() {
+            guard !control.isCancelled else {
+                abortAll()
+                finish(.failure(TransferEngine.cancelledError()))
+                return
+            }
             guard nextIndex < items.count else {
-                completion(.success(()))
+                finish(.success(()))
                 return
             }
             let end = min(nextIndex + TransferEngine.sessionWaveSize, items.count)
             let wave = Array(items[nextIndex..<end])
             nextIndex = end
             announceWave(wave) { waveSessions in
+                guard !control.isCancelled else {
+                    abortAll()
+                    finish(.failure(TransferEngine.cancelledError()))
+                    return
+                }
                 // 挪到后台队列跑：announceWave 的回调多半在 URLSession 的回调队列上，
                 // 那条队列是串行的，这上面不能有阻塞等网络回调的调用
                 DispatchQueue.global().async {
-                    self.runParallelSend(sessions: waveSessions, report: report) { result in
+                    self.runParallelSend(sessions: waveSessions, report: report, control: control) { result in
+                        if control.isCancelled {
+                            abortAll()
+                            finish(.failure(TransferEngine.cancelledError()))
+                            return
+                        }
                         switch result {
                         case .failure(let error):
                             abortAll()
-                            completion(.failure(error))
+                            finish(.failure(error))
                         case .success:
                             sendWave()
                         }
@@ -233,11 +348,13 @@ final class TransferEngine {
             }
         }
         sendWave()
+        return handle
     }
 
     /// 并发发送所有分块；某个文件的最后一块发完后再给它发 finish。
     private func runParallelSend(sessions: [SendSession],
                                  report: @escaping (Int64, String) -> Void,
+                                 control: SendControl,
                                  completion: @escaping (Result<Void, Error>) -> Void) {
         guard !sessions.isEmpty else {
             completion(.success(()))
@@ -275,6 +392,7 @@ final class TransferEngine {
         for _ in 0..<workerCount {
             workers.async(group: group) {
                 while true {
+                    if control.isCancelled { failure.set(TransferEngine.cancelledError()); return }
                     if failure.hasValue { return }
                     guard let work = queue.next() else { return }
                     let session = sessions[work.sessionIndex]
@@ -282,20 +400,24 @@ final class TransferEngine {
                         if work.length == 0 {
                             // 空文件：没有分块，会话已建好，直接收尾
                             try TransferEngine.postFinish(baseURL: session.base,
-                                                         transferID: session.transferID)
+                                                         transferID: session.transferID,
+                                                         control: control)
                             continue
                         }
                         let data = try TransferEngine.readChunk(at: session.item.url,
                                                              offset: work.offset,
                                                              length: Int64(work.length))
+                        if control.isCancelled { throw TransferEngine.cancelledError() }
                         try TransferEngine.postChunk(baseURL: session.base, transferID: session.transferID,
-                                                    offset: work.offset, data: data)
+                                                    offset: work.offset, data: data,
+                                                    control: control)
                         report(Int64(data.count), session.item.url.lastPathComponent)
                         if remaining.finishOne(work.sessionIndex) {
-                            try TransferEngine.postFinish(baseURL: session.base, transferID: session.transferID)
+                            try TransferEngine.postFinish(baseURL: session.base, transferID: session.transferID,
+                                                         control: control)
                         }
                     } catch {
-                        failure.set(error)
+                        failure.set(control.isCancelled ? TransferEngine.cancelledError() : error)
                         return
                     }
                 }
@@ -303,7 +425,9 @@ final class TransferEngine {
         }
 
         group.notify(queue: .main) {
-            if let error = failure.value {
+            if control.isCancelled {
+                completion(.failure(TransferEngine.cancelledError()))
+            } else if let error = failure.value {
                 NSLog("[MoonDrop] 上传中断: \(error)")
                 // 会话由调用方统一 abort（它知道所有批次建了哪些会话）
                 completion(.failure(error))
@@ -425,6 +549,7 @@ final class TransferEngine {
     /// （对端刚被唤醒时，第一次连接常被直接丢弃）
     private func announce(bases: [String], transferID: String, fileName: String, relPath: String,
                           total: Int64, rootName: String?, batchID: String, fileCount: Int, batchBytes: Int64,
+                          control: SendControl,
                           completion: @escaping (Result<String, Error>) -> Void) {
         let lastError = ErrorBox()
         // 首选地址（通常是可路由的 IPv4）的错误更有诊断价值；
@@ -434,6 +559,10 @@ final class TransferEngine {
         let busyDeadline = Date().addingTimeInterval(TransferEngine.busyRetryTimeout)
 
         func attempt(_ index: Int, round: Int) {
+            guard !control.isCancelled else {
+                completion(.failure(TransferEngine.cancelledError()))
+                return
+            }
             guard index < bases.count else {
                 if round == 0 {
                     DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { attempt(0, round: 1) }
@@ -447,7 +576,12 @@ final class TransferEngine {
             Logger.write("尝试连接 \(base)")
             announceOnce(transferID: transferID, fileName: fileName,
                          relPath: relPath, total: total, rootName: rootName, batchID: batchID,
-                         fileCount: fileCount, batchBytes: batchBytes, baseURL: base) { result in
+                         fileCount: fileCount, batchBytes: batchBytes, baseURL: base,
+                         control: control) { result in
+                if control.isCancelled {
+                    completion(.failure(TransferEngine.cancelledError()))
+                    return
+                }
                 switch result {
                 case .success(let state):
                     switch state {
@@ -457,7 +591,8 @@ final class TransferEngine {
                         self.awaitAcceptance(transferID: transferID, fileName: fileName, relPath: relPath,
                                              total: total, rootName: rootName, batchID: batchID,
                                              fileCount: fileCount, batchBytes: batchBytes, baseURL: base,
-                                             deadline: Date().addingTimeInterval(300), completion: completion)
+                                             deadline: Date().addingTimeInterval(300), control: control,
+                                             completion: completion)
                     case .busy:
                         // 对方同时在收的文件太多：等它传完一个文件腾出槽位再重试。
                         // 本批只建了 4 个会话（远小于对方上限 8），
@@ -469,10 +604,24 @@ final class TransferEngine {
                             return
                         }
                         DispatchQueue.global().asyncAfter(deadline: .now() + TransferEngine.busyRetryInterval) {
-                            attempt(index, round: round)
+                            if control.isCancelled {
+                                completion(.failure(TransferEngine.cancelledError()))
+                            } else {
+                                attempt(index, round: round)
+                            }
                         }
                     }
                 case .failure(let error):
+                    if control.isCancelled {
+                        completion(.failure(TransferEngine.cancelledError()))
+                        return
+                    }
+                    // 接收方已取消：不需要再试其它地址，也不要包装成「对方离线」
+                    let ns = error as NSError
+                    if ns.domain == "MoonDrop" && ns.code == 410 {
+                        completion(.failure(error))
+                        return
+                    }
                     NSLog("[MoonDrop] 连接失败 \(base): \(error)")
                     if firstError.value == nil { firstError.set(error) }
                     lastError.set(error)
@@ -486,7 +635,12 @@ final class TransferEngine {
     private func awaitAcceptance(transferID: String, fileName: String, relPath: String,
                                  total: Int64, rootName: String?, batchID: String, fileCount: Int,
                                  batchBytes: Int64, baseURL: String, deadline: Date,
+                                 control: SendControl,
                                  completion: @escaping (Result<String, Error>) -> Void) {
+        guard !control.isCancelled else {
+            completion(.failure(TransferEngine.cancelledError()))
+            return
+        }
         guard Date() < deadline else {
             completion(.failure(NSError(domain: "MoonDrop", code: 408, userInfo: [
                 NSLocalizedDescriptionKey: "等待对方确认接收超时"
@@ -494,9 +648,17 @@ final class TransferEngine {
             return
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+            guard !control.isCancelled else {
+                completion(.failure(TransferEngine.cancelledError()))
+                return
+            }
             self.announceOnce(transferID: transferID, fileName: fileName, relPath: relPath,
                               total: total, rootName: rootName, batchID: batchID, fileCount: fileCount,
-                              batchBytes: batchBytes, baseURL: baseURL) { result in
+                              batchBytes: batchBytes, baseURL: baseURL, control: control) { result in
+                if control.isCancelled {
+                    completion(.failure(TransferEngine.cancelledError()))
+                    return
+                }
                 switch result {
                 case .success(let state):
                     switch state {
@@ -507,7 +669,7 @@ final class TransferEngine {
                         self.awaitAcceptance(transferID: transferID, fileName: fileName, relPath: relPath,
                                              total: total, rootName: rootName, batchID: batchID,
                                              fileCount: fileCount, batchBytes: batchBytes, baseURL: baseURL,
-                                             deadline: deadline, completion: completion)
+                                             deadline: deadline, control: control, completion: completion)
                     }
                 case .failure(let error):
                     completion(.failure(error))
@@ -534,6 +696,18 @@ final class TransferEngine {
         return false
     }
 
+    static func cancelledError() -> NSError {
+        NSError(domain: "MoonDrop", code: NSUserCancelledError, userInfo: [
+            NSLocalizedDescriptionKey: "已取消发送"
+        ])
+    }
+
+    static func receiverCancelledError(_ message: String) -> NSError {
+        NSError(domain: "MoonDrop", code: 410, userInfo: [
+            NSLocalizedDescriptionKey: message
+        ])
+    }
+
     /// 把底层错误包装成带原因说明的错误；本地网络被拒时用专门的错误码，
     /// 界面上据此弹「打开系统设置」，而不是显示一句误导人的话。
     private static func makeError(_ raw: Error) -> Error {
@@ -555,7 +729,7 @@ final class TransferEngine {
 
     private func announceOnce(transferID: String, fileName: String, relPath: String,
                               total: Int64, rootName: String?, batchID: String, fileCount: Int,
-                              batchBytes: Int64, baseURL: String,
+                              batchBytes: Int64, baseURL: String, control: SendControl,
                               completion: @escaping (Result<BeginState, Error>) -> Void) {
         var comps = URLComponents()
         comps.queryItems = [
@@ -576,7 +750,10 @@ final class TransferEngine {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 4
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        var taskRef: URLSessionDataTask?
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+            if let t = taskRef { control.unregister(t) }
+            if control.isCancelled { return completion(.failure(TransferEngine.cancelledError())) }
             if let err { return completion(.failure(err)) }
             guard let code = (resp as? HTTPURLResponse)?.statusCode else {
                 return completion(.failure(URLError(.badServerResponse)))
@@ -593,8 +770,18 @@ final class TransferEngine {
                     NSLocalizedDescriptionKey: text
                 ])))
             }
+            if code == 410 {
+                let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? "接收方已取消接收"
+                return completion(.failure(TransferEngine.receiverCancelledError(text)))
+            }
             completion(.failure(URLError(.badServerResponse)))
-        }.resume()
+        }
+        taskRef = task
+        guard control.register(task) else {
+            completion(.failure(TransferEngine.cancelledError()))
+            return
+        }
+        task.resume()
     }
 
     /// 读取文件的某一段（每个并发任务各开一个句柄，按偏移定位）
@@ -611,7 +798,9 @@ final class TransferEngine {
 
     /// 发送一个分块并等待结果（工作线程里同步调用）
     private static func postChunk(baseURL: String, transferID: String,
-                                  offset: Int64, data: Data) throws {
+                                  offset: Int64, data: Data,
+                                  control: SendControl) throws {
+        if control.isCancelled { throw cancelledError() }
         guard let url = URL(string: "\(baseURL)/macdrop/chunk?id=\(transferID)&offset=\(offset)") else {
             throw URLError(.badURL)
         }
@@ -622,21 +811,34 @@ final class TransferEngine {
 
         let semaphore = DispatchSemaphore(value: 0)
         var result: Result<Void, Error> = .success(())
-        URLSession.shared.uploadTask(with: request, from: data) { _, response, error in
-            if let error {
+        var taskRef: URLSessionUploadTask?
+        let task = URLSession.shared.uploadTask(with: request, from: data) { _, response, error in
+            if let t = taskRef { control.unregister(t) }
+            if control.isCancelled {
+                result = .failure(cancelledError())
+            } else if let error {
                 result = .failure(error)
-            } else if let code = (response as? HTTPURLResponse)?.statusCode,
-                      !(200..<300).contains(code) {
-                result = .failure(URLError(.badServerResponse))
+            } else if let code = (response as? HTTPURLResponse)?.statusCode {
+                if code == 410 {
+                    result = .failure(receiverCancelledError("接收方已取消接收"))
+                } else if !(200..<300).contains(code) {
+                    result = .failure(URLError(.badServerResponse))
+                }
             }
             semaphore.signal()
-        }.resume()
+        }
+        taskRef = task
+        guard control.register(task) else { throw cancelledError() }
+        task.resume()
         semaphore.wait()
+        if control.isCancelled { throw cancelledError() }
         try result.get()
     }
 
     /// 收尾：校验并交付
-    private static func postFinish(baseURL: String, transferID: String) throws {
+    private static func postFinish(baseURL: String, transferID: String,
+                                   control: SendControl) throws {
+        if control.isCancelled { throw cancelledError() }
         guard let url = URL(string: "\(baseURL)/macdrop/finish?id=\(transferID)") else {
             throw URLError(.badURL)
         }
@@ -646,16 +848,27 @@ final class TransferEngine {
 
         let semaphore = DispatchSemaphore(value: 0)
         var result: Result<Void, Error> = .success(())
-        URLSession.shared.dataTask(with: request) { _, response, error in
-            if let error {
+        var taskRef: URLSessionDataTask?
+        let task = URLSession.shared.dataTask(with: request) { _, response, error in
+            if let t = taskRef { control.unregister(t) }
+            if control.isCancelled {
+                result = .failure(cancelledError())
+            } else if let error {
                 result = .failure(error)
-            } else if let code = (response as? HTTPURLResponse)?.statusCode,
-                      !(200..<300).contains(code) {
-                result = .failure(URLError(.badServerResponse))
+            } else if let code = (response as? HTTPURLResponse)?.statusCode {
+                if code == 410 {
+                    result = .failure(receiverCancelledError("接收方已取消接收"))
+                } else if !(200..<300).contains(code) {
+                    result = .failure(URLError(.badServerResponse))
+                }
             }
             semaphore.signal()
-        }.resume()
+        }
+        taskRef = task
+        guard control.register(task) else { throw cancelledError() }
+        task.resume()
         semaphore.wait()
+        if control.isCancelled { throw cancelledError() }
         try result.get()
     }
 

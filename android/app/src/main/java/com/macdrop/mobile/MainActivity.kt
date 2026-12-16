@@ -41,7 +41,9 @@ import com.macdrop.mobile.net.NetUtil
 import com.macdrop.mobile.net.OutgoingFile
 import com.macdrop.mobile.net.Peer
 import com.macdrop.mobile.net.PeerKind
+import com.macdrop.mobile.net.ReceiverCancelledException
 import com.macdrop.mobile.net.ReceiverRuntime
+import com.macdrop.mobile.net.TransferCancelledException
 import com.macdrop.mobile.net.SubnetScan
 import com.macdrop.mobile.store.ClipboardCapture
 import com.macdrop.mobile.store.ClipboardEntry
@@ -121,6 +123,7 @@ class MainActivity : Activity() {
     private lateinit var transferProgress: MoonProgressView
     private lateinit var transferDetail: TextView
     private lateinit var transferWarn: TextView
+    private lateinit var transferCancelButton: MoonButton
 
     private lateinit var pendingCard: LinearLayout
     private lateinit var pendingTitle: TextView
@@ -420,9 +423,15 @@ class MainActivity : Activity() {
             setPadding(0, ui.dp(8), 0, 0)
             visibility = View.GONE
         }
+        transferCancelButton = MoonButton(
+            this, ui, MoonButton.Style.GHOST, MoonStrings.t("取消发送")
+        ).apply {
+            visibility = View.GONE
+        }
         transferCard.addView(transferTitle, blockParams())
         transferCard.addView(transferDetail, blockParams())
         transferCard.addView(transferWarn, blockParams())
+        transferCard.addView(transferCancelButton, blockParams(top = 6))
         field.addView(transferCard, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         content.addView(field, blockParams().apply {
             leftMargin = -ui.dp(12)
@@ -835,11 +844,17 @@ class MainActivity : Activity() {
             lastReceiveResult = ReceiverRuntime.lastResult
             // Match the service's completion prefix, never words inside a filename.
             // 结果可能是在切换语言之前生成的，两种语言的前缀都要认。
-            val error = !hasReceivedPrefix(lastReceiveResult)
+            val received = hasReceivedPrefix(lastReceiveResult)
+            val cancelled = isCancelledPrefix(lastReceiveResult)
+            val error = !received && !cancelled
             showResult(
                 lastReceiveResult,
                 error,
-                if (error) MoonStrings.t("接收失败") else MoonStrings.t("接收完成")
+                when {
+                    cancelled -> MoonStrings.t("已取消")
+                    error -> MoonStrings.t("接收失败")
+                    else -> MoonStrings.t("接收完成")
+                }
             )
         }
         // 接收完成用事件计数触发刷新：只看结果文案会在同名文件连发时漏掉，
@@ -939,6 +954,11 @@ class MainActivity : Activity() {
     private fun hasReceivedPrefix(message: String): Boolean = listOf(
         "已接收：", "已接收并存入相册：",
         "Received: ", "Received and saved to Photos: "
+    ).any { message.startsWith(it) }
+
+    private fun isCancelledPrefix(message: String): Boolean = listOf(
+        "已取消接收：", "发送方已取消接收：",
+        "Receiving Canceled:", "Sender Canceled:"
     ).any { message.startsWith(it) }
 
     /// 连接详情弹层用：把「没地址」和「广播没上线」分开说清楚
@@ -1134,6 +1154,23 @@ class MainActivity : Activity() {
         }
         transferWarn.visibility =
             if (outgoing && sendingLargeFile) View.VISIBLE else View.GONE
+        transferCancelButton.visibility = View.VISIBLE
+        if (outgoing) {
+            val cancelling = SendRuntime.cancelling
+            transferCancelButton.text = if (cancelling) MoonStrings.t("正在取消…") else MoonStrings.t("取消发送")
+            transferCancelButton.isEnabled = !cancelling
+            transferCancelButton.setOnClickListener { SendRuntime.cancel() }
+        } else {
+            transferCancelButton.text = MoonStrings.t("取消接收")
+            transferCancelButton.isEnabled = true
+            transferCancelButton.setOnClickListener { cancelReceiving() }
+        }
+    }
+
+    private fun cancelReceiving() {
+        startService(
+            Intent(this, ReceiverService::class.java).setAction(ReceiverService.ACTION_CANCEL_RECEIVE)
+        )
     }
 
     private fun bindResultTransfer() {
@@ -1153,6 +1190,7 @@ class MainActivity : Activity() {
             if (displayResultIsError) c.dangerText else c.success)
         transferDetail.text = displayResult
         transferWarn.visibility = View.GONE
+        transferCancelButton.visibility = View.GONE
     }
 
     private fun showResult(text: String, error: Boolean, title: String) {
@@ -2076,11 +2114,23 @@ class MainActivity : Activity() {
                     pendingUris.addAll(0, restored)
                     updatePendingUi()
                 }
-                showResult(
-                    MoonStrings.f("发送失败：%s", it.message),
-                    error = true,
-                    title = MoonStrings.t("发送失败")
-                )
+                when (it) {
+                    is ReceiverCancelledException -> showResult(
+                        MoonStrings.t("接收方已取消接收"),
+                        error = false,
+                        title = MoonStrings.t("已取消")
+                    )
+                    is TransferCancelledException -> showResult(
+                        MoonStrings.t("已取消发送"),
+                        error = false,
+                        title = MoonStrings.t("已取消")
+                    )
+                    else -> showResult(
+                        MoonStrings.f("发送失败：%s", it.message),
+                        error = true,
+                        title = MoonStrings.t("发送失败")
+                    )
+                }
             }
         )
         handler.post { maybeAutoPresent() }

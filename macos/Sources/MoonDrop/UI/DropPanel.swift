@@ -34,6 +34,10 @@ final class DropPanel: NSObject {
     private var statusLabel: NSTextField!
     private var deviceLabel: NSTextField!
     private var progressBar: RoundedProgressBar!
+    private var progressCancelRow: DeviceRow?
+    private var progressCancelAction: (() -> Void)?
+    /// 已点过取消，等完成回调回来前不再重复显示取消按钮
+    private var cancelPending = false
 
     private var peers: [Peer] = []
 
@@ -67,6 +71,8 @@ final class DropPanel: NSObject {
 
     var onSend: (([URL], Peer) -> Void)?
     var onReceived: ((URL) -> Void)?
+    var onCancelSend: (() -> Void)?
+    var onCancelReceive: (() -> Void)?
 
     // MARK: - 生命周期
 
@@ -140,6 +146,11 @@ final class DropPanel: NSObject {
         progressBar.isHidden = true
         progressBar.autoresizingMask = [.width, .minYMargin]
 
+        let cancelRow = DeviceRow(title: "取消", symbol: nil, secondary: true)
+        cancelRow.isHidden = true
+        cancelRow.onClick = { [weak self] in self?.handleProgressCancel() }
+        progressCancelRow = cancelRow
+
         iconHolder = NSView(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
         iconHolder.wantsLayer = true
         iconHolder.alphaValue = 1
@@ -179,6 +190,7 @@ final class DropPanel: NSObject {
         dropView.addSubview(deviceLabel)
         dropView.addSubview(statusLabel)
         dropView.addSubview(progressBar)
+        dropView.addSubview(cancelRow)
 
         panel.contentView = container
         currentSize = Self.collapsedSize
@@ -231,6 +243,7 @@ final class DropPanel: NSObject {
         deviceLabel.frame = NSRect(x: 10, y: b.height - 30, width: b.width - 20, height: 18)
         statusLabel.frame = NSRect(x: 10, y: b.height - 64, width: b.width - 20, height: 22)
         progressBar.frame = NSRect(x: 34, y: b.height - 92, width: b.width - 68, height: 8)
+        progressCancelRow?.frame = NSRect(x: 14, y: 4, width: b.width - 28, height: 26)
         let side: CGFloat = 30
         iconHolder.frame = NSRect(x: (b.width - side) / 2, y: (b.height - side) / 2,
                                   width: side, height: side)
@@ -381,26 +394,61 @@ final class DropPanel: NSObject {
     }
 
     /// 发送中进度（本机把文件发出去）
-    func updateProgress(_ fraction: Double) { updateProgress(fraction, verb: "传输中") }
+    func updateProgress(_ fraction: Double) {
+        updateProgress(fraction, verb: "传输中", cancelTitle: "取消发送") { [weak self] in
+            self?.onCancelSend?()
+        }
+    }
 
     /// 接收中进度（其他 Mac 发过来的文件）
-    func updateReceiveProgress(_ fraction: Double) { updateProgress(fraction, verb: "接收中") }
+    func updateReceiveProgress(_ fraction: Double) {
+        updateProgress(fraction, verb: "接收中", cancelTitle: "取消接收") { [weak self] in
+            self?.onCancelReceive?()
+        }
+    }
 
-    private func updateProgress(_ fraction: Double, verb: String) {
+    private func updateProgress(_ fraction: Double, verb: String, cancelTitle: String,
+                                cancelAction: @escaping () -> Void) {
         prepareForStatusUI()
         progressBar.isHidden = false
         progressBar.setFraction(fraction, animated: true)
         statusLabel.textColor = .labelColor
-        statusLabel.stringValue = String(format: "\(verb) %.0f%%", fraction * 100)
+        if cancelPending {
+            statusLabel.stringValue = "正在取消…"
+        } else {
+            statusLabel.stringValue = String(format: "\(verb) %.0f%%", fraction * 100)
+            showProgressCancel(title: cancelTitle, action: cancelAction)
+        }
     }
 
     /// 开始接收：即使面板原来隐藏/收起，也自动出现并展开
     func beginReceive() {
         prepareForStatusUI()
+        cancelPending = false
         progressBar.isHidden = false
         progressBar.setFraction(0, animated: false)
         statusLabel.textColor = .labelColor
         statusLabel.stringValue = "正在接收…"
+        showProgressCancel(title: "取消接收") { [weak self] in
+            self?.onCancelReceive?()
+        }
+    }
+
+    private func showProgressCancel(title: String, action: @escaping () -> Void) {
+        guard let row = progressCancelRow else { return }
+        progressCancelAction = action
+        row.setTitle(title)
+        row.isHidden = false
+        layoutSubviews()
+    }
+
+    private func handleProgressCancel() {
+        guard !cancelPending, let action = progressCancelAction else { return }
+        cancelPending = true
+        progressCancelRow?.isHidden = true
+        statusLabel.textColor = .labelColor
+        statusLabel.stringValue = "正在取消…"
+        action()
     }
 
     /// 进度/结果出现前：确保可见、展开、尺寸正确（隐藏则临时唤出，结束后再隐藏）
@@ -421,6 +469,9 @@ final class DropPanel: NSObject {
 
     func finishProgress(text: String, isError: Bool = false) {
         prepareForStatusUI()
+        cancelPending = false
+        progressCancelAction = nil
+        progressCancelRow?.isHidden = true
         progressBar.isHidden = true
         progressBar.setFraction(0, animated: false)
         statusLabel.stringValue = text
@@ -748,6 +799,10 @@ final class DeviceRow: NSView {
     private let nameLabel = NSTextField(labelWithString: "")
     private let iconView = NSImageView()
     private let hasIcon: Bool
+
+    func setTitle(_ title: String) {
+        nameLabel.stringValue = title
+    }
 
     init(title: String, symbol: String?, secondary: Bool = false) {
         hasIcon = symbol != nil

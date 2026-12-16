@@ -272,6 +272,7 @@ final class HTTPService {
         case 403: return "Forbidden"
         case 404: return "Not Found"
         case 409: return "Conflict"
+        case 410: return "Gone"
         case 500: return "Internal Server Error"
         default: return "Status"
         }

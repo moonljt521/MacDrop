@@ -1,5 +1,11 @@
 import Foundation
 
+/// 接收方在传输过程中主动取消（服务端返回 410）
+struct ReceiverCancelledError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 final class TransferClient {
     private static let chunkSize = 2 * 1024 * 1024
     private static let confirmTimeout: TimeInterval = 300
@@ -216,6 +222,8 @@ final class TransferClient {
                     }
                 } catch let error as ConfirmationRejected {
                     throw error
+                } catch let error as ReceiverCancelledError {
+                    throw error
                 } catch {
                     if error is CancellationError { throw error }
                     if firstError == nil { firstError = error }
@@ -285,6 +293,10 @@ final class TransferClient {
             let message = String(data: data, encoding: .utf8) ?? moonT("对方已拒绝接收")
             throw ConfirmationRejected(message: message)
         }
+        if code == 410 {
+            let message = String(data: data, encoding: .utf8) ?? moonT("接收方已取消接收")
+            throw ReceiverCancelledError(message: message)
+        }
         throw URLError(.badServerResponse)
     }
 
@@ -294,6 +306,8 @@ final class TransferClient {
             do {
                 try await postChunkOnce(baseURL: baseURL, transferID: transferID, offset: offset, data: data)
                 return
+            } catch let error as ReceiverCancelledError {
+                throw error
             } catch {
                 lastError = error
                 guard attempt < 2, !Task.isCancelled else { break }
@@ -309,10 +323,13 @@ final class TransferClient {
         request.httpMethod = "POST"
         request.timeoutInterval = 60
         request.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
-        let (_, response) = try await URLSession.shared.upload(for: request, from: data)
-        guard let code = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(code) else {
-            throw URLError(.badServerResponse)
+        let (data, response) = try await URLSession.shared.upload(for: request, from: data)
+        guard let code = (response as? HTTPURLResponse)?.statusCode else { throw URLError(.badServerResponse) }
+        if code == 410 {
+            let message = String(data: data, encoding: .utf8) ?? moonT("接收方已取消接收")
+            throw ReceiverCancelledError(message: message)
         }
+        guard (200..<300).contains(code) else { throw URLError(.badServerResponse) }
     }
 
     private static func postFinish(baseURL: String, transferID: String) async throws {
@@ -320,10 +337,13 @@ final class TransferClient {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 30
-        let (_, response) = try await URLSession.shared.data(for: request)
-        guard let code = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(code) else {
-            throw URLError(.badServerResponse)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let code = (response as? HTTPURLResponse)?.statusCode else { throw URLError(.badServerResponse) }
+        if code == 410 {
+            let message = String(data: data, encoding: .utf8) ?? moonT("接收方已取消接收")
+            throw ReceiverCancelledError(message: message)
         }
+        guard (200..<300).contains(code) else { throw URLError(.badServerResponse) }
     }
 
     private static func abort(baseURL: String, transferID: String) {

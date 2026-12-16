@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var path: String
         var root: String
         var total: Int64
+        var batchID: String
     }
 
     private struct PendingBegin {
@@ -51,6 +52,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastActivity: [String: Date] = [:]
     private var pendingBegins: [String: PendingBegin] = [:]
     private var batches: [String: Batch] = [:]
+    /// 接收端主动取消后的传输 / 批次：发送端后续请求返回 410，不再重建会话
+    private var cancelledTransfers: [String: Date] = [:]
+    private var cancelledBatches: [String: Date] = [:]
+    /// 取消记录保留一段时间，足够让发送端收到 410 并停止
+    private static let cancelRetention: TimeInterval = 120
+    /// 当前发送句柄，供面板上的「取消发送」调用
+    private var activeSend: SendHandle?
     private var confirmationQueue: [Confirmation] = []
     private var showingConfirmation = false
     private var watchdog: DispatchSourceTimer?
@@ -78,6 +86,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         status.onReceived = { [weak self] url in
             Logger.write("收到文件：\(url.path)")
             self?.notifyReceived(url)
+        }
+        status.onCancelSend = { [weak self] in
+            self?.cancelActiveSend()
+        }
+        status.onCancelReceive = { [weak self] in
+            self?.cancelActiveReceives()
         }
 
         installAutoSendIfNeeded()
@@ -231,6 +245,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingBegins = pendingBegins.filter { $0.value.batchID != batchID }
         }
         batches = batches.filter { $0.value.accepted == nil || now.timeIntervalSince($0.value.created) < 600 }
+        let cancelDeadline = now.addingTimeInterval(-Self.cancelRetention)
+        cancelledTransfers = cancelledTransfers.filter { $0.value >= cancelDeadline }
+        cancelledBatches = cancelledBatches.filter { $0.value >= cancelDeadline }
         stateLock.unlock()
 
         for victim in victims {
@@ -259,6 +276,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async {
             self.showReceiveResult("接收中断（已收 \(percent)%）", isError: true)
         }
+    }
+
+    /// 接收端用户取消当前所有接收：删掉暂存、通知发送端停止、面板给出结果
+    private func cancelActiveReceives() {
+        stateLock.lock()
+        let metas = pendingMeta
+        let now = Date()
+        for (id, meta) in metas {
+            cancelledTransfers[id] = now
+            cancelledBatches[meta.batchID] = now
+        }
+        pendingMeta.removeAll()
+        receivedBytes.removeAll()
+        receivedOffsets.removeAll()
+        lastRecvPercent.removeAll()
+        lastActivity.removeAll()
+        stateLock.unlock()
+        guard !metas.isEmpty else { return }
+        for id in metas.keys { engine.cancelReceive(transferID: id) }
+        Logger.write("用户取消接收（\(metas.count) 个文件）")
+        DispatchQueue.main.async {
+            self.showReceiveResult("已取消接收")
+        }
+    }
+
+    private func cancelActiveSend() {
+        guard let handle = activeSend else { return }
+        Logger.write("用户取消发送")
+        handle.cancel()
     }
 
     private func refreshReceivePanel() {
@@ -370,7 +416,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard size >= 0 else { return .failure("文件大小无效") }
         let batchID = req.query["batch"].flatMap { $0.isEmpty ? nil : $0 } ?? id
-        let meta = ReceiveMeta(name: name, path: req.query["path"] ?? "", root: req.query["root"] ?? "", total: size)
+        let meta = ReceiveMeta(name: name, path: req.query["path"] ?? "", root: req.query["root"] ?? "",
+                               total: size, batchID: batchID)
         let item = PendingBegin(id: id, meta: meta, batchID: batchID)
         let confirmation = Confirmation(
             batchID: batchID,
@@ -382,6 +429,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         stateLock.lock()
+        if cancelledBatches[batchID] != nil || cancelledTransfers[id] != nil {
+            stateLock.unlock()
+            return .failure("接收方已取消接收", status: 410)
+        }
         if pendingMeta[id] != nil {
             stateLock.unlock()
             return .json(["ok": true])
@@ -533,6 +584,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return .failure("缺少参数")
             }
             stateLock.lock()
+            if cancelledTransfers[id] != nil {
+                stateLock.unlock()
+                return .failure("接收方已取消接收", status: 410)
+            }
             guard let total = pendingMeta[id]?.total else {
                 stateLock.unlock()
                 return .failure("未知传输 ID", status: 404)
@@ -551,6 +606,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 try engine.appendChunk(transferID: id, offset: offset, data: req.body)
                 stateLock.lock()
+                if cancelledTransfers[id] != nil {
+                    stateLock.unlock()
+                    return .failure("接收方已取消接收", status: 410)
+                }
                 let isNewOffset = receivedOffsets[id, default: []].insert(offset).inserted
                 if isNewOffset { receivedBytes[id] = (receivedBytes[id] ?? 0) + Int64(req.body.count) }
                 let done = receivedBytes[id] ?? 0
@@ -562,12 +621,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if changed { DispatchQueue.main.async { self.refreshReceivePanel() } }
                 return .json(["ok": true])
             } catch {
+                stateLock.lock()
+                let cancelled = cancelledTransfers[id] != nil
+                stateLock.unlock()
+                if cancelled { return .failure("接收方已取消接收", status: 410) }
                 return .failure(error.localizedDescription, status: 500)
             }
 
         case ("POST", "/macdrop/finish"):
             guard let id = req.query["id"] else { return .failure("缺少参数") }
             stateLock.lock()
+            if cancelledTransfers[id] != nil {
+                stateLock.unlock()
+                return .failure("接收方已取消接收", status: 410)
+            }
             let meta = pendingMeta.removeValue(forKey: id)
             let complete = meta != nil && receivedBytes[id] == meta?.total
             receivedBytes.removeValue(forKey: id)
@@ -613,13 +680,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let id = req.query["id"] {
                 engine.cancelReceive(transferID: id)
                 stateLock.lock()
-                pendingMeta.removeValue(forKey: id)
+                let wasActive = pendingMeta.removeValue(forKey: id) != nil
                 receivedBytes.removeValue(forKey: id)
                 receivedOffsets.removeValue(forKey: id)
                 lastRecvPercent.removeValue(forKey: id)
                 lastActivity.removeValue(forKey: id)
                 stateLock.unlock()
-                DispatchQueue.main.async { self.showReceiveResult("发送方已取消接收", isError: true) }
+                // 接收端自己取消后发送端也会来 abort，别覆盖本地「已取消接收」的结果
+                if wasActive {
+                    DispatchQueue.main.async { self.showReceiveResult("发送方已取消接收") }
+                }
             }
             return .json(["ok": true])
 
@@ -639,13 +709,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Logger.write("目标地址 host=\(peer.host) port=\(peer.port) 备选=\(peer.alternatives.joined(separator: ","))")
 
         status.refreshPanelStatus()
-        engine.send(items: items, to: peer,
+        activeSend = engine.send(items: items, to: peer,
                     progress: { p in
             DispatchQueue.main.async {
                 self.status.showProgress(p.fraction)
             }
-        }, completion: { result in
+        }, completion: { [weak self] result in
             DispatchQueue.main.async {
+                guard let self else { return }
+                self.activeSend = nil
                 switch result {
                 case .success:
                     let names = items.first?.url.lastPathComponent ?? ""
@@ -653,12 +725,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.status.showResult("已发送 \(names)\(more)")
                     Logger.write("发送完成 → \(peer.name)")
                 case .failure(let err):
-                    self.status.showResult("发送失败：\(err.localizedDescription)", isError: true)
-                    Logger.write("发送失败：\(err)\(self.connectHint(for: err))")
-                    // 本地网络权限被拒时，弹窗直接把人送到系统设置，
-                    // 光在面板上写一句话会让人一直去折腾对端设备
-                    if (err as NSError).code == 1009 {
-                        self.showLocalNetworkAlert()
+                    let ns = err as NSError
+                    if ns.domain == "MoonDrop" && ns.code == NSUserCancelledError {
+                        self.status.showResult("已取消发送")
+                        Logger.write("发送已取消 → \(peer.name)")
+                    } else if ns.domain == "MoonDrop" && ns.code == 410 {
+                        self.status.showResult("接收方已取消接收")
+                        Logger.write("发送中断：接收方已取消接收")
+                    } else {
+                        self.status.showResult("发送失败：\(err.localizedDescription)", isError: true)
+                        Logger.write("发送失败：\(err)\(self.connectHint(for: err))")
+                        // 本地网络权限被拒时，弹窗直接把人送到系统设置，
+                        // 光在面板上写一句话会让人一直去折腾对端设备
+                        if ns.code == 1009 {
+                            self.showLocalNetworkAlert()
+                        }
                     }
                 }
             }

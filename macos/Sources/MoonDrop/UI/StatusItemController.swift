@@ -18,6 +18,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     var onSend: (([URL], Peer) -> Void)?
     var onReceived: ((URL) -> Void)?
+    var onCancelSend: (() -> Void)?
+    var onCancelReceive: (() -> Void)?
     /// 设备列表变化时回调（测试钩子 MACDROP_AUTO_SEND 用它找到对端）
     var onPeersUpdated: (([Peer]) -> Void)?
 
@@ -45,6 +47,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         panel.onReceived = { [weak self] url in
             self?.onReceived?(url)
         }
+        panel.onCancelSend = { [weak self] in self?.onCancelSend?() }
+        panel.onCancelReceive = { [weak self] in self?.onCancelReceive?() }
 
         bonjour.onPeersChanged = { [weak self] peers in
             self?.peers = peers

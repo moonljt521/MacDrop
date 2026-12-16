@@ -62,6 +62,7 @@ final class AppModel: ObservableObject {
     }
 
     @Published private(set) var sending = false
+    @Published private(set) var sendCancelling = false
     @Published private(set) var sendProgress: Double = 0
     @Published private(set) var sendText = ""
     @Published private(set) var sendLargeFile = false
@@ -701,6 +702,7 @@ final class AppModel: ObservableObject {
 
         let totalBytes = files.reduce(Int64(0)) { $0 + $1.size }
         sending = true
+        sendCancelling = false
         sendProgress = 0
         sendText = moonT("准备发送…")
         sendLargeFile = totalBytes > 100 * 1024 * 1024
@@ -717,6 +719,7 @@ final class AppModel: ObservableObject {
                     progress: { [weak self] sent, total, name in
             Task { @MainActor in
                 guard let self else { return }
+                guard !self.sendCancelling else { return }
                 // 并发时回调可能乱序到达，进度只增不减
                 let fraction = total > 0 ? Double(sent) / Double(total) : 0
                 self.sendProgress = max(self.sendProgress, fraction)
@@ -731,6 +734,7 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 self.endSendBackgroundTask()
                 self.sending = false
+                self.sendCancelling = false
                 self.sendLargeFile = false
                 switch result {
                 case .success:
@@ -742,8 +746,15 @@ final class AppModel: ObservableObject {
                                     target: peer.name, size: totalBytes)
                 case .failure(let error):
                     self.sendText = ""
-                    if error is CancellationError {
-                        self.resultText = moonT("已取消")
+                    let ns = error as NSError
+                    let cancelled = error is CancellationError
+                        || (error as? URLError)?.code == .cancelled
+                        || ns.code == NSUserCancelledError
+                    if error is ReceiverCancelledError {
+                        self.resultText = moonT("接收方已取消接收")
+                        self.resultIsError = false
+                    } else if cancelled {
+                        self.resultText = moonT("已取消发送")
                         self.resultIsError = false
                     } else {
                         self.resultText = moonTF("发送失败：%@", error.localizedDescription)
@@ -829,8 +840,16 @@ final class AppModel: ObservableObject {
     private func handleReceiveStopped(_ stopped: ReceiveStopped) {
         receiveSessions.removeValue(forKey: stopped.id)
         updateReceiveState()
-        resultText = moonTF("%@：%@", stopped.reason, stopped.name)
-        resultIsError = true
+        if stopped.reason == "已取消接收" {
+            resultText = moonTF("已取消接收：%@", stopped.name)
+            resultIsError = false
+        } else if stopped.reason == "发送方已取消" {
+            resultText = moonTF("发送方已取消接收：%@", stopped.name)
+            resultIsError = false
+        } else {
+            resultText = moonTF("%@：%@", stopped.reason, stopped.name)
+            resultIsError = true
+        }
     }
 
     private func updateReceiveState() {
@@ -925,7 +944,16 @@ final class AppModel: ObservableObject {
     }
 
     func cancelSending() {
+        guard sending, !sendCancelling else { return }
+        sendCancelling = true
+        sendText = moonT("正在取消…")
         client.cancel()
+    }
+
+    /// 接收端主动取消当前所有接收
+    func cancelReceiving() {
+        guard receiving else { return }
+        server.cancelActiveReceives()
     }
 
     private func beginBackgroundTaskIfNeeded() {

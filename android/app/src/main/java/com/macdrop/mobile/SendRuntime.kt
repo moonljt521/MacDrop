@@ -25,6 +25,8 @@ object SendRuntime {
 
     var sending = false
         private set
+    var cancelling = false
+        private set
     var progress = 0.0
         private set
     var currentName = ""
@@ -36,6 +38,7 @@ object SendRuntime {
         if (sending || files.isEmpty()) return
         val appContext = context.applicationContext
         sending = true
+        cancelling = false
         progress = 0.0
         currentName = files.first().name
         largeFile = files.sumOf { it.size } > 100L * 1024L * 1024L
@@ -58,6 +61,7 @@ object SendRuntime {
             onComplete = { result ->
                 main.post {
                     sending = false
+                    cancelling = false
                     progress = if (result.isSuccess) 1.0 else 0.0
                     completion = SendCompletion(result, files, peer, restoreUris)
                     if (result.isSuccess) {
@@ -72,6 +76,13 @@ object SendRuntime {
                 }
             }
         )
+    }
+
+    fun cancel() {
+        if (!sending || cancelling) return
+        cancelling = true
+        notifyChanged()
+        client.cancel()
     }
 
     fun consumeCompletion(): SendCompletion? {

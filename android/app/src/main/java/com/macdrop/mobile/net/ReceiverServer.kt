@@ -49,6 +49,7 @@ class ReceiverServer(
         val path: String,
         val root: String,
         val total: Long,
+        val batchID: String,
         val offsets: MutableSet<Long> = mutableSetOf(),
         var receivedBytes: Long = 0,
         var lastPercent: Int = -1,
@@ -59,6 +60,9 @@ class ReceiverServer(
     private val staging = ConcurrentHashMap<String, Entry>()
     private val pending = mutableMapOf<String, Begin>()
     private val batches = mutableMapOf<String, Batch>()
+    /// 接收端主动取消后的传输 / 批次：后续请求返回 410
+    private val cancelledTransfers = ConcurrentHashMap<String, Long>()
+    private val cancelledBatches = ConcurrentHashMap<String, Long>()
     private var server: HttpServer? = null
     private val watchdog = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "macdrop-receive-watchdog").apply { isDaemon = true }
@@ -94,6 +98,8 @@ class ReceiverServer(
             pending.clear()
             batches.clear()
         }
+        cancelledTransfers.clear()
+        cancelledBatches.clear()
     }
 
     fun resolveConfirmation(batchID: String, accepted: Boolean) {
@@ -104,6 +110,24 @@ class ReceiverServer(
             true
         }
         if (found) onConfirmationResolved?.invoke(batchID)
+    }
+
+    /** 用户取消当前所有接收：删暂存、标记 410、通知界面 */
+    fun cancelActiveReceives() {
+        val now = System.currentTimeMillis()
+        val stopped = mutableListOf<ReceiveStopped>()
+        val entries = staging.entries.toList()
+        for ((id, entry) in entries) {
+            if (!staging.remove(id, entry)) continue
+            cancelledTransfers[id] = now
+            cancelledBatches[entry.batchID] = now
+            entry.file.delete()
+            stopped += ReceiveStopped(id, entry.name, "已取消接收")
+        }
+        if (stopped.isNotEmpty()) {
+            MobileLog.write("用户取消接收（${stopped.size} 个文件）")
+            stopped.forEach { onStopped?.invoke(it) }
+        }
     }
 
     private fun route(request: HttpServer.Request): HttpServer.Response {
@@ -146,6 +170,9 @@ class ReceiverServer(
         var autoAccepted: ReceiveConfirmation? = null
         var started: ReceiveProgress? = null
         synchronized(lock) {
+            if (cancelledBatches.containsKey(batchID) || cancelledTransfers.containsKey(id)) {
+                return HttpServer.Response.text("接收方已取消接收", 410)
+            }
             val batch = batches[batchID]
             val trusted = batch == null && isTrusted?.invoke(confirmation) == true
             when {
@@ -194,7 +221,7 @@ class ReceiverServer(
         val file = File(store.stagingDir, "${NetUtil.sanitizeName(begin.id)}__${NetUtil.sanitizeName(begin.name)}")
         if (file.exists()) file.delete()
         if (!file.createNewFile()) return HttpServer.Response.text("无法创建暂存文件", 500)
-        staging[begin.id] = Entry(file, begin.name, begin.path, begin.root, begin.total)
+        staging[begin.id] = Entry(file, begin.name, begin.path, begin.root, begin.total, begin.batchID)
         pending.remove(begin.id)
         return HttpServer.Response.json("""{"ok":true}""")
     }
@@ -202,9 +229,18 @@ class ReceiverServer(
     private fun chunk(request: HttpServer.Request): HttpServer.Response {
         val id = request.query["id"]
         val offset = request.query["offset"]?.toLongOrNull()
-        val entry = id?.let { staging[it] }
         if (id == null || offset == null) return HttpServer.Response.text("缺少参数", 400)
-        if (entry == null) return HttpServer.Response.text("未知传输 ID", 404)
+        if (cancelledTransfers.containsKey(id)) {
+            return HttpServer.Response.text("接收方已取消接收", 410)
+        }
+        val entry = staging[id]
+        if (entry == null) {
+            return if (cancelledTransfers.containsKey(id)) {
+                HttpServer.Response.text("接收方已取消接收", 410)
+            } else {
+                HttpServer.Response.text("未知传输 ID", 404)
+            }
+        }
         synchronized(entry) {
             if (offset < 0 || offset % CHUNK_SIZE != 0L || offset >= entry.total) {
                 return HttpServer.Response.text("分块偏移越界", 400)
@@ -234,7 +270,14 @@ class ReceiverServer(
 
     private fun finish(request: HttpServer.Request): HttpServer.Response {
         val id = request.query["id"] ?: return HttpServer.Response.text("缺少参数", 400)
-        val entry = synchronized(lock) { staging.remove(id) } ?: return HttpServer.Response.text("未知传输 ID", 404)
+        if (cancelledTransfers.containsKey(id)) {
+            return HttpServer.Response.text("接收方已取消接收", 410)
+        }
+        val entry = synchronized(lock) { staging.remove(id) } ?: return if (cancelledTransfers.containsKey(id)) {
+            HttpServer.Response.text("接收方已取消接收", 410)
+        } else {
+            HttpServer.Response.text("未知传输 ID", 404)
+        }
         synchronized(entry) {
             if (entry.receivedBytes != entry.total || entry.file.length() != entry.total) {
                 entry.file.delete()
@@ -293,6 +336,8 @@ class ReceiverServer(
                 batch.accepted != null && now - batch.created > BATCH_RETENTION_MS
             }
         }
+        cancelledTransfers.entries.removeAll { now - it.value > CANCEL_RETENTION_MS }
+        cancelledBatches.entries.removeAll { now - it.value > CANCEL_RETENTION_MS }
         stopped.forEach { onStopped?.invoke(it) }
         expiredBatches.distinct().forEach { onConfirmationResolved?.invoke(it) }
     }
@@ -306,5 +351,6 @@ class ReceiverServer(
         private const val CONFIRM_IDLE_TIMEOUT_MS = 20_000L
         private const val CONFIRM_HARD_LIMIT_MS = 600_000L
         private const val BATCH_RETENTION_MS = 600_000L
+        private const val CANCEL_RETENTION_MS = 120_000L
     }
 }

@@ -9,6 +9,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -21,7 +22,47 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlin.concurrent.thread
 
+class TransferCancelledException : IOException(MoonStrings.t("已取消发送"))
+
+class ReceiverCancelledException(message: String) : IOException(message.ifBlank { MoonStrings.t("接收方已取消接收") })
+
 class TransferClient {
+
+    /** 单次发送的取消状态：记录在途连接，取消时一并断开 */
+    private class ActiveRun {
+        val aborted = AtomicBoolean(false)
+        private val connections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+
+        fun track(connection: HttpURLConnection) {
+            connections.add(connection)
+            if (aborted.get()) {
+                connections.remove(connection)
+                try { connection.disconnect() } catch (_: Exception) {}
+                throw TransferCancelledException()
+            }
+        }
+
+        fun untrack(connection: HttpURLConnection) {
+            connections.remove(connection)
+        }
+
+        fun abort() {
+            aborted.set(true)
+            val active = connections.toList()
+            connections.clear()
+            for (connection in active) {
+                try { connection.disconnect() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private val runLock = Any()
+    private var activeRun: ActiveRun? = null
+
+    fun cancel() {
+        val run = synchronized(runLock) { activeRun }
+        run?.abort()
+    }
 
     private data class ChunkTask(
         val sessionIndex: Int,
@@ -56,13 +97,19 @@ class TransferClient {
             return
         }
 
+        val run = ActiveRun()
+        synchronized(runLock) {
+            activeRun?.abort()
+            activeRun = run
+        }
         thread(name = "macdrop-send") {
             val batchID = UUID.randomUUID().toString()
             val batchCache = File(cacheDir, "outgoing/$batchID")
             val sessions = mutableListOf<Session>()
             try {
                 val prepared = files.map { file ->
-                    if (file.size <= 0) copyToCache(file, resolver, batchCache) else file
+                    if (run.aborted.get()) throw TransferCancelledException()
+                    if (file.size <= 0) copyToCache(file, resolver, batchCache, run) else file
                 }
                 val total = prepared.sumOf { it.size }
                 val bases = (listOf(peer.host) + peer.alternatives).map {
@@ -71,7 +118,7 @@ class TransferClient {
                 val remaining = AtomicIntegerArray(IntArray(prepared.size) { chunkCount(prepared[it].size) })
                 val sessionArray = AtomicReferenceArray<Session?>(prepared.size)
                 val queue = LinkedBlockingQueue<ChunkTask>(PARALLEL_CHUNKS * 2)
-                val aborted = AtomicBoolean(false)
+                val aborted = run.aborted
                 val allDone = AtomicBoolean(false)
                 val error = AtomicReference<Throwable?>(null)
                 val sent = AtomicLong(0)
@@ -82,7 +129,7 @@ class TransferClient {
                     pool.execute {
                         try {
                             while (true) {
-                                if (aborted.get()) break
+                                if (run.aborted.get()) break
                                 val task = queue.poll(300, TimeUnit.MILLISECONDS)
                                 if (task == null) {
                                     if (allDone.get() && queue.isEmpty()) break
@@ -90,18 +137,23 @@ class TransferClient {
                                 }
                                 val index = task.sessionIndex
                                 val session = sessionArray.get(index) ?: continue
-                                postChunk(session.base, session.transferID, task.offset, task.data)
+                                postChunk(run, session.base, session.transferID, task.offset, task.data)
                                 val totalSent = sent.addAndGet(task.data.size.toLong())
                                 onProgress(totalSent, total, session.file.name)
                                 if (remaining.decrementAndGet(index) == 0) {
                                     // finish 之后接收端才会释放这个文件的会话槽位
-                                    finish(session.base, session.transferID)
+                                    finish(run, session.base, session.transferID)
                                     task.waveFinished.incrementAndGet()
                                 }
                             }
                         } catch (t: Throwable) {
-                            error.compareAndSet(null, t)
-                            aborted.set(true)
+                            val failure = if (run.aborted.get() && t !is ReceiverCancelledException && t !is TransferCancelledException) {
+                                TransferCancelledException()
+                            } else {
+                                t
+                            }
+                            error.compareAndSet(null, failure)
+                            run.abort()
                         } finally {
                             workers.countDown()
                         }
@@ -127,7 +179,7 @@ class TransferClient {
                             null
                         }
                         val base = announce(
-                            bases, id, file, root, batchID, senderName, senderID, prepared.size, total
+                            run, bases, id, file, root, batchID, senderName, senderID, prepared.size, total
                         )
                         val session = Session(file, id, base)
                         sessions += session
@@ -137,7 +189,7 @@ class TransferClient {
                     // 空文件没有分块，直接收尾
                     for (i in waveIndices.filter { prepared[it].size == 0L }) {
                         val session = sessionArray.get(i) ?: continue
-                        finish(session.base, session.transferID)
+                        finish(run, session.base, session.transferID)
                         waveFinished.incrementAndGet()
                     }
 
@@ -167,8 +219,13 @@ class TransferClient {
                                     }
                                 } ?: throw IOException(MoonStrings.f("无法读取 %s", prepared[i].name))
                             } catch (t: Throwable) {
-                                error.compareAndSet(null, t)
-                                aborted.set(true)
+                                val failure = if (run.aborted.get() && t !is ReceiverCancelledException && t !is TransferCancelledException) {
+                                    TransferCancelledException()
+                                } else {
+                                    t
+                                }
+                                error.compareAndSet(null, failure)
+                                run.abort()
                             }
                         }
                     }
@@ -186,6 +243,7 @@ class TransferClient {
                 pool.shutdown()
 
                 val failure = error.get()
+                    ?: if (run.aborted.get()) TransferCancelledException() else null
                 if (failure != null) {
                     abortAll(sessions)
                     onComplete(Result.failure(failure))
@@ -193,9 +251,15 @@ class TransferClient {
                     onComplete(Result.success(Unit))
                 }
             } catch (error: Exception) {
+                val failure = when {
+                    error is TransferCancelledException || error is ReceiverCancelledException -> error
+                    run.aborted.get() -> TransferCancelledException()
+                    else -> error
+                }
                 abortAll(sessions)
-                onComplete(Result.failure(error))
+                onComplete(Result.failure(failure))
             } finally {
+                synchronized(runLock) { if (activeRun === run) activeRun = null }
                 batchCache.deleteRecursively()
             }
         }
@@ -203,12 +267,21 @@ class TransferClient {
 
     private fun chunkCount(size: Long): Int = ((size + CHUNK_SIZE - 1) / CHUNK_SIZE).toInt()
 
-    private fun copyToCache(file: OutgoingFile, resolver: ContentResolver, batchCache: File): OutgoingFile {
+    private fun copyToCache(file: OutgoingFile, resolver: ContentResolver, batchCache: File, run: ActiveRun): OutgoingFile {
         batchCache.mkdirs()
         val temp = File(batchCache, UUID.randomUUID().toString())
         try {
+            if (run.aborted.get()) throw TransferCancelledException()
             resolver.openInputStream(file.uri)?.use { input ->
-                temp.outputStream().use { output -> input.copyTo(output) }
+                temp.outputStream().use { output ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        if (run.aborted.get()) throw TransferCancelledException()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                }
             } ?: throw IOException(MoonStrings.f("无法读取 %s", file.name))
             return OutgoingFile(Uri.fromFile(temp), file.name, file.relativePath, temp.length())
         } catch (error: Exception) {
@@ -220,6 +293,7 @@ class TransferClient {
     private data class Session(val file: OutgoingFile, val transferID: String, val base: String)
 
     private fun announce(
+        run: ActiveRun,
         bases: List<String>,
         transferID: String,
         file: OutgoingFile,
@@ -234,14 +308,16 @@ class TransferClient {
         // 对方忙（同时在收的文件太多）时的等待上限
         val busyDeadline = System.currentTimeMillis() + BUSY_RETRY_TIMEOUT_MS
         for (round in 0..1) {
+            if (run.aborted.get()) throw TransferCancelledException()
             var baseIndex = 0
             while (baseIndex < bases.size) {
+                if (run.aborted.get()) throw TransferCancelledException()
                 val base = bases[baseIndex]
                 try {
-                    when (announceOnce(base, transferID, file, root, batchID, senderName, senderID, fileCount, batchBytes)) {
+                    when (announceOnce(run, base, transferID, file, root, batchID, senderName, senderID, fileCount, batchBytes)) {
                         BeginState.ACCEPTED -> return base
                         BeginState.PENDING -> return awaitAcceptance(
-                            base, transferID, file, root, batchID, senderName, senderID,
+                            run, base, transferID, file, root, batchID, senderName, senderID,
                             fileCount, batchBytes
                         )
                         BeginState.BUSY -> {
@@ -257,19 +333,28 @@ class TransferClient {
                     }
                 } catch (error: ConfirmationRejected) {
                     throw error
+                } catch (error: ReceiverCancelledException) {
+                    throw error
+                } catch (error: TransferCancelledException) {
+                    throw error
                 } catch (error: Exception) {
+                    if (run.aborted.get()) throw TransferCancelledException()
                     lastError = error
                     // 这个地址连不上，换下一个
                     baseIndex += 1
                 }
             }
-            if (round == 0) Thread.sleep(400)
+            if (round == 0) {
+                if (run.aborted.get()) throw TransferCancelledException()
+                Thread.sleep(400)
+            }
         }
         val reason = lastError?.message ?: MoonStrings.t("无法连接对端")
         throw IOException(MoonStrings.f("%s（对方可能在后台或已离线，请在对方屏幕上打开 MoonDrop）", reason))
     }
 
     private fun awaitAcceptance(
+        run: ActiveRun,
         base: String,
         transferID: String,
         file: OutgoingFile,
@@ -283,23 +368,31 @@ class TransferClient {
         val deadline = System.currentTimeMillis() + CONFIRM_TIMEOUT_MS
         var lastError: Exception? = null
         while (System.currentTimeMillis() < deadline) {
+            if (run.aborted.get()) throw TransferCancelledException()
             try {
-                when (announceOnce(base, transferID, file, root, batchID, senderName, senderID, fileCount, batchBytes)) {
+                when (announceOnce(run, base, transferID, file, root, batchID, senderName, senderID, fileCount, batchBytes)) {
                     BeginState.ACCEPTED -> return base
                     // 还在等确认（或者对方正忙），继续轮询
                     BeginState.PENDING, BeginState.BUSY -> Unit
                 }
             } catch (error: ConfirmationRejected) {
                 throw error
+            } catch (error: ReceiverCancelledException) {
+                throw error
+            } catch (error: TransferCancelledException) {
+                throw error
             } catch (error: Exception) {
+                if (run.aborted.get()) throw TransferCancelledException()
                 lastError = error
             }
+            if (run.aborted.get()) throw TransferCancelledException()
             Thread.sleep(500)
         }
         throw IOException(lastError?.message ?: MoonStrings.t("等待对方确认接收超时"))
     }
 
     private fun announceOnce(
+        run: ActiveRun,
         base: String,
         transferID: String,
         file: OutgoingFile,
@@ -323,64 +416,89 @@ class TransferClient {
             "files" to fileCount.toString(),
             "bytes" to batchBytes.toString()
         ).joinToString("&") { (key, value) -> "${encode(key)}=${encode(value)}" }
-        val connection = open("$base/macdrop/begin?$query", connectTimeoutMs = 4_000)
-        connection.requestMethod = "POST"
-        connection.doOutput = true
-        connection.setFixedLengthStreamingMode(0)
-        connection.outputStream.close()
-        return when (connection.responseCode) {
-            HttpURLConnection.HTTP_OK -> {
-                check(connection)
-                BeginState.ACCEPTED
-            }
-            HttpURLConnection.HTTP_ACCEPTED -> {
-                check(connection)
-                BeginState.PENDING
-            }
-            429 -> {
-                // 对方同时在收的文件太多：等它传完一个文件腾出槽位
-                BeginState.BUSY
-            }
-            else -> {
-                val message = responseText(connection)
-                if (connection.responseCode == HttpURLConnection.HTTP_FORBIDDEN) {
-                    throw ConfirmationRejected(message.ifBlank { "对方已拒绝接收" })
+        val connection = open(run, "$base/macdrop/begin?$query", connectTimeoutMs = 4_000)
+        try {
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setFixedLengthStreamingMode(0)
+            connection.outputStream.close()
+            return when (connection.responseCode) {
+                HttpURLConnection.HTTP_OK -> {
+                    check(connection)
+                    BeginState.ACCEPTED
                 }
-                throw IOException("HTTP ${connection.responseCode} ${message.take(200)}".trim())
+                HttpURLConnection.HTTP_ACCEPTED -> {
+                    check(connection)
+                    BeginState.PENDING
+                }
+                429 -> {
+                    // 对方同时在收的文件太多：等它传完一个文件腾出槽位
+                    BeginState.BUSY
+                }
+                410 -> {
+                    val message = responseText(connection)
+                    throw ReceiverCancelledException(message)
+                }
+                else -> {
+                    val message = responseText(connection)
+                    if (connection.responseCode == HttpURLConnection.HTTP_FORBIDDEN) {
+                        throw ConfirmationRejected(message.ifBlank { "对方已拒绝接收" })
+                    }
+                    throw IOException("HTTP ${connection.responseCode} ${message.take(200)}".trim())
+                }
             }
+        } finally {
+            run.untrack(connection)
         }
     }
 
-    private fun postChunk(base: String, transferID: String, offset: Long, data: ByteArray) {
+    private fun postChunk(run: ActiveRun, base: String, transferID: String, offset: Long, data: ByteArray) {
         var lastError: Exception? = null
         for (attempt in 0 until 3) {
+            if (run.aborted.get()) throw TransferCancelledException()
             try {
-                postChunkOnce(base, transferID, offset, data)
+                postChunkOnce(run, base, transferID, offset, data)
                 return
+            } catch (error: ReceiverCancelledException) {
+                throw error
+            } catch (error: TransferCancelledException) {
+                throw error
             } catch (error: Exception) {
+                if (run.aborted.get()) throw TransferCancelledException()
                 lastError = error
-                if (attempt < 2) Thread.sleep(400L * (attempt + 1))
+                if (attempt < 2) {
+                    Thread.sleep(400L * (attempt + 1))
+                    if (run.aborted.get()) throw TransferCancelledException()
+                }
             }
         }
         throw lastError ?: IOException(MoonStrings.t("分块发送失败"))
     }
 
-    private fun postChunkOnce(base: String, transferID: String, offset: Long, data: ByteArray) {
-        val connection = open("$base/macdrop/chunk?id=$transferID&offset=$offset")
-        connection.requestMethod = "POST"
-        connection.doOutput = true
-        connection.setFixedLengthStreamingMode(data.size)
-        connection.outputStream.use { it.write(data) }
-        check(connection)
+    private fun postChunkOnce(run: ActiveRun, base: String, transferID: String, offset: Long, data: ByteArray) {
+        val connection = open(run, "$base/macdrop/chunk?id=$transferID&offset=$offset")
+        try {
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setFixedLengthStreamingMode(data.size)
+            connection.outputStream.use { it.write(data) }
+            check(connection)
+        } finally {
+            run.untrack(connection)
+        }
     }
 
-    private fun finish(base: String, transferID: String) {
-        val connection = open("$base/macdrop/finish?id=$transferID")
-        connection.requestMethod = "POST"
-        connection.doOutput = true
-        connection.setFixedLengthStreamingMode(0)
-        connection.outputStream.close()
-        check(connection)
+    private fun finish(run: ActiveRun, base: String, transferID: String) {
+        val connection = open(run, "$base/macdrop/finish?id=$transferID")
+        try {
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setFixedLengthStreamingMode(0)
+            connection.outputStream.close()
+            check(connection)
+        } finally {
+            run.untrack(connection)
+        }
     }
 
     private fun abortAll(sessions: List<Session>) {
@@ -389,7 +507,7 @@ class TransferClient {
 
     private fun abort(base: String, transferID: String) {
         try {
-            val connection = open("$base/macdrop/abort?id=$transferID", connectTimeoutMs = 10_000)
+            val connection = openRaw("$base/macdrop/abort?id=$transferID", connectTimeoutMs = 10_000)
             connection.requestMethod = "POST"
             connection.doOutput = true
             connection.setFixedLengthStreamingMode(0)
@@ -399,7 +517,7 @@ class TransferClient {
         }
     }
 
-    private fun open(url: String, connectTimeoutMs: Int = 15_000): HttpURLConnection {
+    private fun openRaw(url: String, connectTimeoutMs: Int = 15_000): HttpURLConnection {
         val connection = URL(url).openConnection() as HttpURLConnection
         connection.connectTimeout = connectTimeoutMs
         connection.readTimeout = 60_000
@@ -407,9 +525,17 @@ class TransferClient {
         return connection
     }
 
+    private fun open(run: ActiveRun, url: String, connectTimeoutMs: Int = 15_000): HttpURLConnection {
+        if (run.aborted.get()) throw TransferCancelledException()
+        val connection = openRaw(url, connectTimeoutMs)
+        run.track(connection)
+        return connection
+    }
+
     private fun check(connection: HttpURLConnection) {
         val code = connection.responseCode
         val text = responseText(connection)
+        if (code == 410) throw ReceiverCancelledException(text)
         if (code !in 200..299) throw IOException("HTTP $code ${text.take(200)}".trim())
     }
 

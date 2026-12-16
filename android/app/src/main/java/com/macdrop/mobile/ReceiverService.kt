@@ -99,7 +99,11 @@ class ReceiverService : Service() {
         receiver.onStopped = { stopped ->
             synchronized(activeLock) { active.remove(stopped.id) }
             publishReceiveState()
-            ReceiverRuntime.lastResult = "${stopped.reason}：${stopped.name}"
+            ReceiverRuntime.lastResult = when (stopped.reason) {
+                "已取消接收" -> MoonStrings.f("已取消接收：%s", stopped.name)
+                "发送方已取消" -> MoonStrings.f("发送方已取消接收：%s", stopped.name)
+                else -> MoonStrings.f("%s：%s", MoonStrings.t(stopped.reason), stopped.name)
+            }
             ReceiverRuntime.notifyChanged()
         }
         receiver.onConfirm = { confirmation ->
@@ -136,6 +140,9 @@ class ReceiverService : Service() {
                 if (!batchID.isNullOrEmpty()) {
                     server?.resolveConfirmation(batchID, intent.action == ACTION_CONFIRM_ACCEPT)
                 }
+            }
+            ACTION_CANCEL_RECEIVE -> {
+                server?.cancelActiveReceives()
             }
         }
         return START_STICKY
@@ -432,6 +439,7 @@ class ReceiverService : Service() {
         const val ACTION_READVERTISE = "com.macdrop.mobile.action.READVERTISE"
         const val ACTION_CONFIRM_ACCEPT = "com.macdrop.mobile.action.CONFIRM_ACCEPT"
         const val ACTION_CONFIRM_REJECT = "com.macdrop.mobile.action.CONFIRM_REJECT"
+        const val ACTION_CANCEL_RECEIVE = "com.macdrop.mobile.action.CANCEL_RECEIVE"
         const val EXTRA_BATCH_ID = "batch_id"
     }
 }
