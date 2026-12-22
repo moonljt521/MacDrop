@@ -174,8 +174,14 @@ final class DropPanel: NSObject {
         dropView.onCrossMachineDrop = { [weak self] names in
             self?.handleCrossMachineDrop(names)
         }
-        dropView.onDragEnter = { [weak self] in
-            self?.dragEntered()
+        dropView.onTextDropped = { [weak self] text in
+            self?.handleTextDrop(text)
+        }
+        dropView.onPaste = { [weak self] in
+            self?.pasteClipboardText()
+        }
+        dropView.onDragEnter = { [weak self] isText in
+            self?.dragEntered(isText: isText)
         }
         dropView.onDragExit = { [weak self] in
             self?.dragExited()
@@ -302,11 +308,16 @@ final class DropPanel: NSObject {
         }
     }
 
-    private func dragEntered() {
+    private func dragEntered(isText: Bool = false) {
         isDragHovering = true
         autoShownForTransfer = false  // 用户自己来拖了，之后保持可见
         pendingCollapse?.cancel()
         pendingCollapse = nil
+        if isText {
+            // 让用户一眼看出拖进来的是文字，松手不是发文件
+            statusLabel.textColor = .labelColor
+            statusLabel.stringValue = "松手，发送这段文字"
+        }
         setHovering(true)
         setExpanded(true, animated: true)
     }
@@ -315,6 +326,8 @@ final class DropPanel: NSObject {
         isDragHovering = false
         setHovering(false)
         pendingCollapse?.cancel()
+        // 只在没开始发送时恢复默认提示：刚松手已经进入传输/选择器了，别把进度文案盖掉
+        if !isBusy { refreshStatus() }
         let work = DispatchWorkItem { [weak self] in self?.collapse() }
         pendingCollapse = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
@@ -367,6 +380,7 @@ final class DropPanel: NSObject {
 
     func hide() {
         if pickerMode {
+            TextTransfer.discard(pendingURLs)
             tearDownPicker()
             isBusy = false
         }
@@ -508,10 +522,41 @@ final class DropPanel: NSObject {
 
     // MARK: - 拖放处理
 
+    /// 拖进来的是一段文字：写成 txt 后和文件走同一条发送通道（协议、接收端都不用改）
+    private func handleTextDrop(_ text: String) {
+        guard let url = TextTransfer.write(text) else {
+            finishProgress(text: "文字暂存失败，没能发送", isError: true)
+            NSSound.beep()
+            return
+        }
+        Logger.write("文字 \(text.count) 字 → \(url.lastPathComponent)")
+        handleLocalDrop([url])
+    }
+
+    /// 菜单栏 / 全局快捷键发文字：和拖文字进悬浮窗走同一条路（多设备照样弹选择器）
+    func sendText(_ text: String) {
+        if !isVisible { show() }
+        handleTextDrop(text)
+    }
+
+    /// 读剪贴板里的文字并发送（菜单栏、全局快捷键、圆形悬浮窗右键共用）
+    func pasteClipboardText() {
+        switch DragContentReader.read(from: .general) {
+        case .text(let text):
+            Logger.write("发送剪贴板文字（\(text.count) 字）")
+            sendText(text)
+        case .files, .remoteNames:
+            finishProgress(text: "剪贴板里是文件，直接拖进悬浮窗就能发", isError: true)
+        case .none:
+            finishProgress(text: "剪贴板里没有文字", isError: true)
+        }
+    }
+
     private func handleLocalDrop(_ urls: [URL]) {
         isBusy = true
         busyGeneration += 1
         guard !peers.isEmpty else {
+            TextTransfer.discard(urls)
             finishProgress(text: "没发现其他设备", isError: true)
             NSSound.beep()
             return
@@ -529,6 +574,8 @@ final class DropPanel: NSObject {
 
     /// 多台 Mac 在线时，拖入后弹出的设备列表（AirDrop 式点选目标）
     private func showPicker(for urls: [URL]) {
+        // 选择器还开着又来了新的一批（比如右键粘贴）：上一批没选中的文字临时文件先清掉
+        if pickerMode { TextTransfer.discard(pendingURLs) }
         pendingURLs = urls
         isBusy = true
         pickerMode = true
@@ -588,6 +635,7 @@ final class DropPanel: NSObject {
     }
 
     private func cancelPicker() {
+        TextTransfer.discard(pendingURLs)
         tearDownPicker()
         isBusy = false
         refreshStatus()
@@ -704,19 +752,24 @@ final class DropView: NSView {
 
     var onDropped: (([URL]) -> Void)?
     var onCrossMachineDrop: (([String]) -> Void)?
-    var onDragEnter: (() -> Void)?
+    var onTextDropped: ((String) -> Void)?
+    /// 右键菜单「粘贴并发送」
+    var onPaste: (() -> Void)?
+    /// 参数 isText：悬停时拖的是不是文字（用来换一句提示）
+    var onDragEnter: ((_ isText: Bool) -> Void)?
     var onDragExit: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        registerForDraggedTypes([.fileURL])
+        // .string / .URL：从任意 App 里拖选中的文字或链接也能落进悬浮窗
+        registerForDraggedTypes([.fileURL, .string, .URL])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        onDragEnter?()
+        onDragEnter?(DragContentReader.isText(sender.draggingPasteboard))
         return .copy
     }
 
@@ -738,23 +791,41 @@ final class DropView: NSView {
 
         let pasteboard = sender.draggingPasteboard
 
-        // 优先当普通本地文件处理
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self],
-                                            options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
+        switch DragContentReader.read(from: pasteboard) {
+        case .files(let urls):
             onDropped?(urls)
             return true
-        }
-
-        // 跨机拖放：只能拿到文件名
-        if let names = pasteboard.readObjects(forClasses: [NSString.self],
-                                              options: nil) as? [String],
-           !names.isEmpty {
+        case .remoteNames(let names):
             onCrossMachineDrop?(names)
             return true
+        case .text(let text):
+            onTextDropped?(text)
+            return true
+        case .none:
+            return false
         }
+    }
 
-        return false
+    /// 圆形悬浮窗的右键菜单：只有「粘贴并发送」一项，剪贴板里没文字时变灰
+    /// （圆心浮窗本身是拖放区，这里算是给「复制了文字」场景的快捷入口）
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        // 手动控制启用状态（默认 autoenablesItems 会无视 isEnabled）
+        menu.autoenablesItems = false
+        let paste = NSMenuItem(title: "粘贴并发送（⌃⌥V）",
+                               action: #selector(pasteAndSend), keyEquivalent: "")
+        paste.target = self
+        if case .text = DragContentReader.read(from: .general) {
+            paste.isEnabled = true
+        } else {
+            paste.isEnabled = false
+        }
+        menu.addItem(paste)
+        return menu
+    }
+
+    @objc private func pasteAndSend() {
+        onPaste?()
     }
 
     /// 松手落下的瞬间：整个面板轻微回弹一下

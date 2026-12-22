@@ -19,6 +19,7 @@ Native file transfer between **Mac, iPhone and Android** over the local network.
 - Apple devices on a *different* Wi-Fi in range show up too, tagged "peer-to-peer" (AWDL); Android devices need the same Wi-Fi
 - Custom device name on every platform (menu bar → Rename this Mac; iOS: 本机 → 重命名本机; Android: 本机 → 重命名本机)
 - Send files, or pick photos and videos straight from the library (iOS / Android: Send from Photos; macOS: menu → Send from Photos…)
+- On macOS, copy text with ⌘C and press the global shortcut ⌃⌥V (or the menu bar → Send Clipboard Text): it is written to `剪贴板-timestamp.txt` and sent as a regular txt file. Right-click the panel → Paste and Send works too; apps that allow it can still drag selected text/links onto the panel (no receiver changes needed)
 - Receive on any platform, with progress on both ends
 - Open or share files from other apps (iOS: Open in / Share, Android: share sheet)
 - Entering the app turns clipboard text into a pending `.txt` file, ready to send (iOS / Android; switchable off in settings)
@@ -125,7 +126,7 @@ Ordinary files are published to **Download/来自另一台Mac**. With the defaul
 ## Usage
 
 1. Start MoonDrop on both devices, on the same network.
-2. Send: pick files, pick photos/videos from the library (or drag them onto the macOS panel). iOS and Android ask which device to use.
+2. Send: pick files, pick photos/videos from the library (or drag files or selected text onto the macOS panel). iOS and Android ask which device to use.
 3. The receiver announces the finished file — tap it to preview, or use **Share** to pass it on. Photos and videos are already in the system library; MoonDrop puts them there directly rather than copying a second time.
 
 History: "Sent" and "Received" each keep a list with a one-tap clear in the section header. Clearing received deletes ordinary downloaded files, but photos and videos already in the system photo library are kept on both Android and iOS — on Android they only disappear from the received list (the app remembers the clear timestamp and filters older gallery entries).
@@ -154,6 +155,7 @@ cd macos
 ./test-e2e.sh 52399      # chunked transfer, SHA256, name collision, staging cleanup
 ./test-discovery.sh      # two instances: discovery, no self-discovery, same-name peers
 ./test-multi-file.sh     # many files: a selection larger than the receiver's session limit still arrives
+./test-text-send.sh      # dragged text: written to 剪贴板-timestamp.txt and sent over the file channel, content matches
 ```
 
 ## Security

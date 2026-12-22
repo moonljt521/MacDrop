@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import UniformTypeIdentifiers
 
 /// 菜单栏控制器。
@@ -11,6 +12,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
+    /// 全局快捷键 ⌃⌥V：发送剪贴板文字（持有实例才不会被释放）
+    private var textHotKey: GlobalHotKey?
 
     private let cfg = Config.shared
     private var bonjour = BonjourService()
@@ -59,6 +62,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         bonjour.advertise(name: cfg.deviceName, port: cfg.port)
         bonjour.browse()
+
+        // 选中文字在很多 App 里根本拖不出来，所以主入口是「复制 → ⌃⌥V」
+        let hotKey = GlobalHotKey(id: 1) { [weak self] in self?.sendClipboardText() }
+        if hotKey.register(keyCode: UInt32(kVK_ANSI_V),
+                           modifiers: UInt32(controlKey | optionKey)) {
+            textHotKey = hotKey
+            Logger.write("全局快捷键 ⌃⌥V 已注册（发送剪贴板文字）")
+        } else {
+            Logger.write("全局快捷键 ⌃⌥V 注册失败（可能被其他 App 占用），仍可从菜单栏发送剪贴板文字")
+        }
     }
 
     func restartAdvertising() {
@@ -170,6 +183,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         sendAlbum.target = self
         menu.addItem(sendAlbum)
 
+        // 发文字：选中文字很多 App 拖不出来，⌘C 后点这里或按 ⌃⌥V 最稳。
+        // 快捷键写在标题里而不是 keyEquivalent：全局快捷键已经接管，避免菜单打开时重复触发
+        let sendText = NSMenuItem(title: "发送剪贴板文字（⌃⌥V）",
+                                  action: #selector(sendClipboardText), keyEquivalent: "")
+        sendText.target = self
+        menu.addItem(sendText)
+
         menu.addItem(.separator())
 
         let toggle = NSMenuItem(title: panel.isVisible ? "隐藏悬浮窗" : "显示悬浮窗",
@@ -250,6 +270,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         panel.prompt = "发送"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         onSend?(panel.urls, peer)
+    }
+
+    /// 把剪贴板里的文字发出去（菜单栏、全局快捷键、悬浮窗右键共用同一条路）
+    @objc private func sendClipboardText() {
+        panel.pasteClipboardText()
     }
 
     @objc private func clearTransferLog() {

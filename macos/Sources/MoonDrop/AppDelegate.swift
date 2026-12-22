@@ -73,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? cfg.ensureDownloadDir()
         takeOverRunningInstances()
         cleanupStaleStaging()
+        TextTransfer.cleanup()
         Logger.write("MoonDrop 启动，设备名=\(cfg.deviceName)，端口=\(cfg.port)，接收目录=\(cfg.downloadDir)")
 
         startServer()
@@ -95,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         installAutoSendIfNeeded()
+        installAutoSendTextIfNeeded()
         installUIProbeIfNeeded()
     }
 
@@ -122,6 +124,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fired = true
             Logger.write("自动发送钩子：向 \(peer.name) 发送 \(urls.count) 个文件")
             self?.send(urls, to: peer)
+        }
+    }
+
+    /// 测试钩子：MACDROP_AUTO_SEND_TEXT="<对端设备名>:<文字>"
+    /// 找到同名对端后把这段文字按「拖文字进悬浮窗」的同一条路发过去
+    /// （先写成 txt，再走文件通道），用来跑文字发送的端到端回归测试。
+    /// 文字里的字面量 \n 会换成换行。正常运行时该环境变量不存在。
+    private func installAutoSendTextIfNeeded() {
+        guard let spec = ProcessInfo.processInfo.environment["MACDROP_AUTO_SEND_TEXT"],
+              !spec.isEmpty else { return }
+        let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else {
+            Logger.write("文字发送钩子：参数格式应为「设备名:文字」")
+            return
+        }
+        let targetName = parts[0]
+        let text = parts[1].replacingOccurrences(of: "\\n", with: "\n")
+        var fired = false
+        status.onPeersUpdated = { [weak self] peers in
+            guard !fired else { return }
+            guard let peer = peers.first(where: { $0.name == targetName }) else { return }
+            guard let url = TextTransfer.write(text) else {
+                Logger.write("文字发送钩子：文字为空，未发送")
+                return
+            }
+            fired = true
+            Logger.write("文字发送钩子：向 \(peer.name) 发送文字 \(text.count) 字（\(url.lastPathComponent)）")
+            self?.send([url], to: peer)
         }
     }
 
@@ -718,6 +748,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.activeSend = nil
+                // 拖文字生成的临时 txt 发送行结束了就清掉（普通文件不受影响）
+                TextTransfer.discard(items.map { $0.url })
                 switch result {
                 case .success:
                     let names = items.first?.url.lastPathComponent ?? ""
