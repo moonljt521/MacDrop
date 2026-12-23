@@ -8,7 +8,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 object MobileLog {
     fun write(message: String) {
-        Log.i("MoonDropMobile", message)
+        // 注意：小米/澎湃OS 的 logd 会过滤应用 Log.i，实测 Log.w 才能稳定落 logcat 供真机排障
+        Log.w("MoonDropMobile", message)
     }
 }
 
@@ -24,6 +25,10 @@ object ReceiverRuntime {
     @Volatile var notice: String = ""
     /** 界面是否在前台：前台用弹框确认，后台改用通知，避免同一件事提示两遍 */
     @Volatile var appVisible: Boolean = false
+    /** 当前进程里前台接收服务实例是否存活（闹钟自检据此判断要不要拉起服务） */
+    @Volatile var serviceRunning: Boolean = false
+    /** 服务注册的同步自检入口：后台线程调用，包含 loopback 探测与必要的监听/广播修复 */
+    @Volatile var serviceHealthCheck: (() -> Boolean)? = null
 
     /**
      * 每次有文件接收完成就 +1。

@@ -121,7 +121,9 @@ keyPassword=…
 
 Keep `keystore/moondrop-release.jks` and that password backed up — losing them means future builds can no longer update an installed app. Without the file the build fails on purpose.
 
-Ordinary files are published to **Download/来自另一台Mac**. With the default setting, photos and videos go straight to **Pictures/MoonDrop** / **Movies/MoonDrop** as the single copy — they are not saved a second time. The receiver runs as a foreground service, so transfers continue in the background.
+Ordinary files are published to **Download/来自另一台Mac**. With the default setting, photos and videos go straight to **Pictures/MoonDrop** / **Movies/MoonDrop** as the single copy — they are not saved a second time. The receiver runs as a `connectedDevice` foreground service (not subject to Android 15+'s 6-hour `dataSync` background limit), holds its own multicast lock, re-registers Bonjour on network/IP changes, and runs brief system-alarm self-checks (about once a minute, system-scheduled during deep sleep) to rebuild a dead listener (without holding a long-term wake lock).
+
+> Note: a persistent notification, Bonjour resolution, and a successful TCP handshake are all handled by the OS/kernel and can keep working even while the ROM has frozen the app process (cgroup freezer). If background transfers fail to arrive, turn off battery optimization via the in-app "Background Receiving & Keep-alive" panel. On Xiaomi/Redmi also set Battery Saver to **No restrictions**, allow auto-start, and lock the app in Recents. The macOS sender retries connection-level failures for up to 90 seconds (cancelable) to allow the phone time to wake, while failing fast on explicit rejections (HTTP 403).
 
 ## Usage
 
@@ -168,7 +170,7 @@ cd macos
 ## Limitations
 
 - Transfers are not resumable; an interrupted transfer is discarded.
-- iOS suspends discovery and listening in backgrounded apps, so keep the receiver in the foreground for large files; Android keeps them alive with a foreground service.
+- iOS suspends discovery and listening in backgrounded apps, so keep the receiver in the foreground for large files. Android uses a `connectedDevice` foreground service + multicast lock + periodic alarm self-check; OEM battery-freeze policies still require disabling battery optimization (set to "No restrictions" on Xiaomi).
 - The subnet scan only finds devices listening on the default port `52345`, and nothing works across a network that isolates clients from each other.
 - Reaching a device on a *different* Wi-Fi works only between Apple devices (AWDL peer-to-peer); Android needs the same Wi-Fi.
 - Only the byte count is verified, not a content hash.

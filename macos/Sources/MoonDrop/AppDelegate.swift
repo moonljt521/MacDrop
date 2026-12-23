@@ -388,7 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         req.httpMethod = "POST"
         req.timeoutInterval = 1.5
         let done = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: req) { _, _, _ in done.signal() }.resume()
+        LANHttp.session.dataTask(with: req) { _, _, _ in done.signal() }.resume()
         _ = done.wait(timeout: .now() + 2)
     }
 
@@ -742,7 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeSend = engine.send(items: items, to: peer,
                     progress: { p in
             DispatchQueue.main.async {
-                self.status.showProgress(p.fraction)
+                self.status.showProgress(p.fraction, statusNote: p.statusNote)
             }
         }, completion: { [weak self] result in
             DispatchQueue.main.async {

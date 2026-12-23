@@ -20,6 +20,8 @@ struct TransferProgress {
     var sentBytes: Int64 = 0
     var totalBytes: Int64 = 0
     var currentFile: String = ""
+    /// 非传输中的阶段提示（如「正在等待对端唤醒…」「等待对方确认接收…」）；有字节流动时自动回到百分比
+    var statusNote: String = ""
 
     var fraction: Double {
         totalBytes > 0 ? Double(sentBytes) / Double(totalBytes) : 0
@@ -197,6 +199,8 @@ final class TransferEngine {
     private static let busyRetryInterval: TimeInterval = 0.3
     /// 对方忙时最多重试多久（对方传完一个文件就会释放一个会话）
     private static let busyRetryTimeout: TimeInterval = 30
+    /// 建立会话时对方连不通（后台被冻结/短暂休眠）的唤醒等待窗口；窗口内可取消，超时再判离线
+    private static let wakeRetryTimeout: TimeInterval = 90
 
     /// 一次 begin 的结果
     private enum BeginState {
@@ -247,6 +251,18 @@ final class TransferEngine {
             }
         }
 
+        func reportStatus(_ note: String) {
+            DispatchQueue.main.async {
+                let snapshot = tracker.snapshot()
+                var state = TransferProgress()
+                state.totalBytes = total
+                state.sentBytes = snapshot.sent
+                state.currentFile = snapshot.current
+                state.statusNote = note
+                progress(state)
+            }
+        }
+
         // 已建立的所有会话；中途失败或用户取消时统一 abort，不给接收端留下占位的会话
         let openedLock = NSLock()
         var opened: [SendSession] = []
@@ -284,7 +300,7 @@ final class TransferEngine {
                 announce(bases: bases, transferID: transferID, fileName: item.url.lastPathComponent,
                          relPath: item.relativePath, total: item.size, rootName: rootName,
                          batchID: batchID, fileCount: items.count, batchBytes: total,
-                         control: control) { result in
+                         control: control, onStatus: reportStatus) { result in
                     if control.isCancelled {
                         abortAll()
                         finish(.failure(TransferEngine.cancelledError()))
@@ -292,7 +308,7 @@ final class TransferEngine {
                     }
                     switch result {
                     case .failure(let error):
-                        NSLog("[MoonDrop] 发送失败 \(item.url.lastPathComponent): \(error)")
+                        NSLog("%@", "[MoonDrop] 发送失败 \(item.url.lastPathComponent): \(error)")
                         abortAll()
                         finish(.failure(error))
                     case .success(let base):
@@ -428,7 +444,7 @@ final class TransferEngine {
             if control.isCancelled {
                 completion(.failure(TransferEngine.cancelledError()))
             } else if let error = failure.value {
-                NSLog("[MoonDrop] 上传中断: \(error)")
+                NSLog("%@", "[MoonDrop] 上传中断: \(error)")
                 // 会话由调用方统一 abort（它知道所有批次建了哪些会话）
                 completion(.failure(error))
             } else {
@@ -550,6 +566,7 @@ final class TransferEngine {
     private func announce(bases: [String], transferID: String, fileName: String, relPath: String,
                           total: Int64, rootName: String?, batchID: String, fileCount: Int, batchBytes: Int64,
                           control: SendControl,
+                          onStatus: @escaping (String) -> Void = { _ in },
                           completion: @escaping (Result<String, Error>) -> Void) {
         let lastError = ErrorBox()
         // 首选地址（通常是可路由的 IPv4）的错误更有诊断价值；
@@ -557,6 +574,9 @@ final class TransferEngine {
         let firstError = ErrorBox()
         // 对方忙（同时在收的文件太多）时的等待上限
         let busyDeadline = Date().addingTimeInterval(TransferEngine.busyRetryTimeout)
+        // 手机后台被 ROM 冻结时，闹钟自检会在窗口内把进程解冻；给它留一段可取消的等待时间
+        let wakeDeadline = Date().addingTimeInterval(TransferEngine.wakeRetryTimeout)
+        var wakeRounds = 0
 
         func attempt(_ index: Int, round: Int) {
             guard !control.isCancelled else {
@@ -564,11 +584,26 @@ final class TransferEngine {
                 return
             }
             guard index < bases.count else {
-                if round == 0 {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { attempt(0, round: 1) }
-                } else {
+                guard Date() < wakeDeadline else {
                     let raw = firstError.value ?? lastError.value ?? URLError(.badURL)
-                    completion(.failure(TransferEngine.makeError(raw)))
+                    completion(.failure(TransferEngine.makeError(raw, waitedForWake: true)))
+                    return
+                }
+                wakeRounds += 1
+                let delay: TimeInterval = round == 0 ? 0.6 : (round < 4 ? 1.5 : 2.5)
+                onStatus("正在等待对端唤醒/响应…")
+                Logger.write("对端暂未连通，\(String(format: "%.1f", delay)) 秒后继续尝试（第 \(wakeRounds) 轮，唤醒等待窗口内）")
+                DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+                    guard !control.isCancelled else {
+                        completion(.failure(TransferEngine.cancelledError()))
+                        return
+                    }
+                    guard Date() < wakeDeadline else {
+                        let raw = firstError.value ?? lastError.value ?? URLError(.timedOut)
+                        completion(.failure(TransferEngine.makeError(raw, waitedForWake: true)))
+                        return
+                    }
+                    attempt(0, round: round + 1)
                 }
                 return
             }
@@ -588,11 +623,12 @@ final class TransferEngine {
                     case .accepted:
                         completion(.success(base))
                     case .pending:
+                        onStatus("等待对方确认接收…")
                         self.awaitAcceptance(transferID: transferID, fileName: fileName, relPath: relPath,
                                              total: total, rootName: rootName, batchID: batchID,
                                              fileCount: fileCount, batchBytes: batchBytes, baseURL: base,
                                              deadline: Date().addingTimeInterval(300), control: control,
-                                             completion: completion)
+                                             onStatus: onStatus, completion: completion)
                     case .busy:
                         // 对方同时在收的文件太多：等它传完一个文件腾出槽位再重试。
                         // 本批只建了 4 个会话（远小于对方上限 8），
@@ -616,13 +652,13 @@ final class TransferEngine {
                         completion(.failure(TransferEngine.cancelledError()))
                         return
                     }
-                    // 接收方已取消：不需要再试其它地址，也不要包装成「对方离线」
-                    let ns = error as NSError
-                    if ns.domain == "MoonDrop" && ns.code == 410 {
-                        completion(.failure(error))
+                    // 服务端已明确给出协议应答（403 拒绝 / 410 取消 / 400 参数错等）：
+                    // 换地址、等 90 秒都不会改变结果，立即失败且保留原始错误码与文案
+                    guard TransferEngine.isRetryableConnectError(error) else {
+                        completion(.failure(TransferEngine.makeError(error)))
                         return
                     }
-                    NSLog("[MoonDrop] 连接失败 \(base): \(error)")
+                    NSLog("%@", "[MoonDrop] 连接失败 \(base): \(error)")
                     if firstError.value == nil { firstError.set(error) }
                     lastError.set(error)
                     attempt(index + 1, round: round)
@@ -636,6 +672,7 @@ final class TransferEngine {
                                  total: Int64, rootName: String?, batchID: String, fileCount: Int,
                                  batchBytes: Int64, baseURL: String, deadline: Date,
                                  control: SendControl,
+                                 onStatus: @escaping (String) -> Void = { _ in },
                                  completion: @escaping (Result<String, Error>) -> Void) {
         guard !control.isCancelled else {
             completion(.failure(TransferEngine.cancelledError()))
@@ -669,13 +706,51 @@ final class TransferEngine {
                         self.awaitAcceptance(transferID: transferID, fileName: fileName, relPath: relPath,
                                              total: total, rootName: rootName, batchID: batchID,
                                              fileCount: fileCount, batchBytes: batchBytes, baseURL: baseURL,
-                                             deadline: deadline, control: control, completion: completion)
+                                             deadline: deadline, control: control, onStatus: onStatus,
+                                             completion: completion)
                     }
                 case .failure(let error):
-                    completion(.failure(error))
+                    // 等确认期间手机又被系统冻住导致一次轮询超时：在确认窗口内继续等，不直接判死
+                    if TransferEngine.isRetryableConnectError(error), Date() < deadline {
+                        onStatus("对端连接暂时中断，继续等待确认…")
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) {
+                            self.awaitAcceptance(transferID: transferID, fileName: fileName,
+                                                 relPath: relPath, total: total, rootName: rootName,
+                                                 batchID: batchID, fileCount: fileCount,
+                                                 batchBytes: batchBytes, baseURL: baseURL,
+                                                 deadline: deadline, control: control,
+                                                 onStatus: onStatus, completion: completion)
+                        }
+                    } else {
+                        completion(.failure(TransferEngine.makeError(error)))
+                    }
                 }
             }
         }
+    }
+
+    /// 网络/连接层失败（超时、拒绝连接、IPv6 无路由的 -1009、网络中断、DNS、代理误劫持的 502/5xx）可换地址或等待重试；
+    /// 只有本地网络权限明确被拒、403/410（MoonDrop）和 400/507（MoonDropHTTP）属于明确终止条件，立即失败。
+    static func isRetryableConnectError(_ error: Error) -> Bool {
+        // 本地网络权限被拒必须第一时间提示去开权限（path 里含 "Local network prohibited"），不拖进 90s 重试；
+        // 注意 IPv6 无路由也报 -1009 但 path 是 "No network route"，不属于权限被拒，应继续试 IPv4 或重试。
+        if isLocalNetworkBlocked(error) { return false }
+        let ns = error as NSError
+        if ns.domain == "MoonDrop" || ns.domain == "MoonDropHTTP" { return false }
+        if ns.domain == NSURLErrorDomain {
+            switch URLError.Code(rawValue: ns.code) {
+            case .timedOut, .cannotConnectToHost, .networkConnectionLost,
+                 .notConnectedToInternet, .cannotFindHost, .dnsLookupFailed, .badServerResponse:
+                return true
+            default:
+                return false
+            }
+        }
+        if ns.domain == NSPOSIXErrorDomain {
+            return ns.code == Int(ECONNREFUSED) || ns.code == Int(ETIMEDOUT) ||
+                   ns.code == Int(ENETUNREACH) || ns.code == Int(EHOSTUNREACH)
+        }
+        return false
     }
 
     /// macOS 拒绝本地网络访问时，系统会把连接直接掐掉，
@@ -710,15 +785,21 @@ final class TransferEngine {
 
     /// 把底层错误包装成带原因说明的错误；本地网络被拒时用专门的错误码，
     /// 界面上据此弹「打开系统设置」，而不是显示一句误导人的话。
-    private static func makeError(_ raw: Error) -> Error {
+    private static func makeError(_ raw: Error, waitedForWake: Bool = false) -> Error {
         if isLocalNetworkBlocked(raw) {
             return NSError(domain: "MoonDrop", code: 1009, userInfo: [
                 NSLocalizedDescriptionKey: "系统未允许 MoonDrop 访问本地网络，请在「系统设置 → 隐私与安全性 → 本地网络」里打开 MoonDrop"
             ])
         }
+        let ns = raw as NSError
+        // 服务端明确返回的错误（如 403 对方拒绝）或非唤醒等待场景的直接失败：保留原始描述，不统一写成「等 90 秒」
+        if ns.domain == "MoonDrop" || !waitedForWake {
+            return raw
+        }
         let reason = raw.localizedDescription
         return NSError(domain: "MoonDrop", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "\(reason)（对方可能在后台或已离线，请在对方屏幕上打开 MoonDrop）"
+            NSLocalizedDescriptionKey: "\(reason)（等待 90 秒后对方仍无响应：可能已离线，或后台被系统冻结；可检查手机端后台保活设置）",
+            NSUnderlyingErrorKey: raw
         ])
     }
 
@@ -751,7 +832,7 @@ final class TransferEngine {
         req.httpMethod = "POST"
         req.timeoutInterval = 4
         var taskRef: URLSessionDataTask?
-        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+        let task = LANHttp.session.dataTask(with: req) { data, resp, err in
             if let t = taskRef { control.unregister(t) }
             if control.isCancelled { return completion(.failure(TransferEngine.cancelledError())) }
             if let err { return completion(.failure(err)) }
@@ -774,7 +855,19 @@ final class TransferEngine {
                 let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? "接收方已取消接收"
                 return completion(.failure(TransferEngine.receiverCancelledError(text)))
             }
-            completion(.failure(URLError(.badServerResponse)))
+            // 400 参数错误 / 507 空间不足属于明确业务失败，立即报错并保留服务端原因；
+            // 其余非成功码（含代理误劫持返回的 502、服务短暂 5xx）按可重试异常处理，在唤醒窗口内继续尝试。
+            let rawText = data.flatMap { String(data: $0, encoding: .utf8) }?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = (!rawText.isEmpty && rawText.count <= 120 && !rawText.contains("<")) ? rawText : ""
+            if code == 400 || code == 507 {
+                return completion(.failure(NSError(domain: "MoonDropHTTP", code: code, userInfo: [
+                    NSLocalizedDescriptionKey: detail.isEmpty ? "对方拒绝了请求（HTTP \(code)）" : detail
+                ])))
+            }
+            completion(.failure(NSError(domain: NSURLErrorDomain, code: URLError.badServerResponse.rawValue, userInfo: [
+                NSLocalizedDescriptionKey: detail.isEmpty ? "对端或网络返回异常（HTTP \(code)）" : detail
+            ])))
         }
         taskRef = task
         guard control.register(task) else {
@@ -796,23 +889,57 @@ final class TransferEngine {
         return data
     }
 
-    /// 发送一个分块并等待结果（工作线程里同步调用）
+    /// 发送一个分块并等待结果（工作线程里同步调用）。
+    /// 分块在接收端按偏移幂等去重，网络抖动/短暂断连时最多重试 3 次（与 Android 端一致）；
+    /// finish 非幂等，不在此处重试。
     private static func postChunk(baseURL: String, transferID: String,
                                   offset: Int64, data: Data,
                                   control: SendControl) throws {
+        var lastError: Error?
+        for attempt in 0..<3 {
+            if control.isCancelled { throw cancelledError() }
+            do {
+                try postChunkOnce(baseURL: baseURL, transferID: transferID,
+                                  offset: offset, data: data, control: control)
+                return
+            } catch {
+                if control.isCancelled { throw cancelledError() }
+                let ns = error as NSError
+                if (ns.domain == "MoonDrop" && ns.code == 410) || !isRetryableConnectError(error) {
+                    throw error
+                }
+                lastError = error
+                if attempt < 2 {
+                    // 400ms / 800ms 退避，睡眠切片以便用户取消时立刻响应
+                    var remaining = 0.4 * Double(attempt + 1)
+                    while remaining > 0 {
+                        if control.isCancelled { throw cancelledError() }
+                        let step = min(0.1, remaining)
+                        Thread.sleep(forTimeInterval: step)
+                        remaining -= step
+                    }
+                }
+            }
+        }
+        throw lastError ?? URLError(.networkConnectionLost)
+    }
+
+    private static func postChunkOnce(baseURL: String, transferID: String,
+                                      offset: Int64, data: Data,
+                                      control: SendControl) throws {
         if control.isCancelled { throw cancelledError() }
         guard let url = URL(string: "\(baseURL)/macdrop/chunk?id=\(transferID)&offset=\(offset)") else {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 60
+        request.timeoutInterval = 15
         request.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
 
         let semaphore = DispatchSemaphore(value: 0)
         var result: Result<Void, Error> = .success(())
         var taskRef: URLSessionUploadTask?
-        let task = URLSession.shared.uploadTask(with: request, from: data) { _, response, error in
+        let task = LANHttp.session.uploadTask(with: request, from: data) { _, response, error in
             if let t = taskRef { control.unregister(t) }
             if control.isCancelled {
                 result = .failure(cancelledError())
@@ -849,7 +976,7 @@ final class TransferEngine {
         let semaphore = DispatchSemaphore(value: 0)
         var result: Result<Void, Error> = .success(())
         var taskRef: URLSessionDataTask?
-        let task = URLSession.shared.dataTask(with: request) { _, response, error in
+        let task = LANHttp.session.dataTask(with: request) { _, response, error in
             if let t = taskRef { control.unregister(t) }
             if control.isCancelled {
                 result = .failure(cancelledError())
@@ -878,7 +1005,7 @@ final class TransferEngine {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 10
-        URLSession.shared.dataTask(with: request).resume()
+        LANHttp.session.dataTask(with: request).resume()
     }
 
     // MARK: - 辅助

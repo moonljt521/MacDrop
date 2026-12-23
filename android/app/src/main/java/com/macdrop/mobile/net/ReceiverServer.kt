@@ -64,6 +64,7 @@ class ReceiverServer(
     private val cancelledTransfers = ConcurrentHashMap<String, Long>()
     private val cancelledBatches = ConcurrentHashMap<String, Long>()
     private var server: HttpServer? = null
+    @Volatile private var stopped = false
     private val watchdog = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "macdrop-receive-watchdog").apply { isDaemon = true }
     }
@@ -88,7 +89,10 @@ class ReceiverServer(
         return port
     }
 
+    fun isRunning(): Boolean = server?.isRunning() == true
+
     fun stop() {
+        stopped = true
         server?.stop()
         server = null
         watchdog.shutdownNow()
@@ -102,14 +106,18 @@ class ReceiverServer(
         cancelledBatches.clear()
     }
 
-    fun resolveConfirmation(batchID: String, accepted: Boolean) {
+    /** @return 本次是否真正完成了首次确认（重复点击或批次已失效返回 false；幂等，不允许已接受再翻成拒绝） */
+    fun resolveConfirmation(batchID: String, accepted: Boolean): Boolean {
         val found = synchronized(lock) {
             val batch = batches[batchID] ?: return@synchronized false
+            if (batch.accepted != null) return@synchronized false
             batch.accepted = accepted
             batch.touched = System.currentTimeMillis()
             true
         }
-        if (found) onConfirmationResolved?.invoke(batchID)
+        MobileLog.write("确认结果批次 $batchID：accepted=$accepted，生效=$found")
+        if (found && !stopped) onConfirmationResolved?.invoke(batchID)
+        return found
     }
 
     /** 用户取消当前所有接收：删暂存、标记 410、通知界面 */
@@ -131,6 +139,7 @@ class ReceiverServer(
     }
 
     private fun route(request: HttpServer.Request): HttpServer.Response {
+        if (stopped) return HttpServer.Response.text("接收服务已停止", 503)
         return when (request.method to request.path) {
             "GET" to "/macdrop/ping" -> HttpServer.Response.json(
                 JSONObject().put("device", deviceName).put("version", 1)
@@ -195,6 +204,7 @@ class ReceiverServer(
                         pending[id] = begin
                         confirm = confirmation
                         response = pendingResponse()
+                        MobileLog.write("收到接收请求：${confirmation.senderName}「$name」，等待确认（appVisible=${ReceiverRuntime.appVisible}）")
                     }
                 }
                 batch.accepted == null -> {

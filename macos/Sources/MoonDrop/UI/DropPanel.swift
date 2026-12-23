@@ -408,21 +408,21 @@ final class DropPanel: NSObject {
     }
 
     /// 发送中进度（本机把文件发出去）
-    func updateProgress(_ fraction: Double) {
-        updateProgress(fraction, verb: "传输中", cancelTitle: "取消发送") { [weak self] in
+    func updateProgress(_ fraction: Double, statusNote: String = "") {
+        updateProgress(fraction, verb: "传输中", cancelTitle: "取消发送", statusNote: statusNote) { [weak self] in
             self?.onCancelSend?()
         }
     }
 
     /// 接收中进度（其他 Mac 发过来的文件）
     func updateReceiveProgress(_ fraction: Double) {
-        updateProgress(fraction, verb: "接收中", cancelTitle: "取消接收") { [weak self] in
+        updateProgress(fraction, verb: "接收中", cancelTitle: "取消接收", statusNote: "") { [weak self] in
             self?.onCancelReceive?()
         }
     }
 
     private func updateProgress(_ fraction: Double, verb: String, cancelTitle: String,
-                                cancelAction: @escaping () -> Void) {
+                                statusNote: String, cancelAction: @escaping () -> Void) {
         prepareForStatusUI()
         progressBar.isHidden = false
         progressBar.setFraction(fraction, animated: true)
@@ -430,7 +430,9 @@ final class DropPanel: NSObject {
         if cancelPending {
             statusLabel.stringValue = "正在取消…"
         } else {
-            statusLabel.stringValue = String(format: "\(verb) %.0f%%", fraction * 100)
+            statusLabel.stringValue = statusNote.isEmpty
+                ? String(format: "\(verb) %.0f%%", fraction * 100)
+                : statusNote
             showProgressCancel(title: cancelTitle, action: cancelAction)
         }
     }

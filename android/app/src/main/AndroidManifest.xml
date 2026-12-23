@@ -12,10 +12,19 @@
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- 局域网设备互联长期前台接收用 connectedDevice（前置条件 CHANGE_WIFI_MULTICAST_STATE 已声明），
+         不受 dataSync 在 Android 15+ 上的后台 6 小时硬超时限制 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- 仅用于闹钟唤醒后的几秒内自检网络，绝不长期持锁 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 有权限时精确到点唤醒自检；未授权自动降级为 setAndAllowWhileIdle，不影响基础功能 -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 小米/红米专用：用户授权「修改系统设置」后，一键把本应用加入 Millet 省电无限制名单
+         MILLET_NO_RESTRICT_APP（普通的关闭电池优化弹窗写不进该名单） -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
     <!-- 查询系统安装器，用于 ACTION_INSTALL_PACKAGE 不可用时的兜底 -->
     <queries>
@@ -65,6 +74,11 @@
         <service
             android:name=".ReceiverService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- 系统闹钟唤醒入口：进程被 ROM 冻结时，AMS 派发显式广播前会先解冻本进程 -->
+        <receiver
+            android:name=".KeepAliveReceiver"
+            android:exported="false" />
     </application>
 </manifest>

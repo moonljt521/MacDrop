@@ -8,6 +8,7 @@ import java.io.InputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 /**
@@ -46,17 +47,22 @@ class HttpServer(
     @Volatile
     private var running = false
 
+    /** 已 accept 的客户端连接：stop 时必须一并关闭，否则旧 keep-alive 连接会继续把请求交给旧实例处理 */
+    private val clients = ConcurrentHashMap.newKeySet<Socket>()
+
     var port: Int = 0
         private set
 
+    fun isRunning(): Boolean = running && serverSocket?.isClosed == false
+
     /** 优先用 preferredPort，被占用时退回系统随机端口；返回实际端口。 */
     fun start(): Int {
+        // reuseAddress 必须在 bind 之前设置；backlog 适当放宽；bind 失败要关掉刚建的 socket 防 fd 泄漏
         val socket = try {
-            ServerSocket(preferredPort)
+            bindSocket(preferredPort)
         } catch (_: IOException) {
-            ServerSocket(0)
+            bindSocket(0)
         }
-        socket.reuseAddress = true
         serverSocket = socket
         port = socket.localPort
         running = true
@@ -67,10 +73,39 @@ class HttpServer(
                 } catch (_: Exception) {
                     break
                 }
-                thread(name = "macdrop-conn") { handle(connection) }
+                if (!running) {
+                    try {
+                        connection.close()
+                    } catch (_: Exception) {
+                    }
+                    break
+                }
+                clients.add(connection)
+                thread(name = "macdrop-conn") {
+                    try {
+                        handle(connection)
+                    } finally {
+                        clients.remove(connection)
+                    }
+                }
             }
         }
         return port
+    }
+
+    private fun bindSocket(portToBind: Int): ServerSocket {
+        val socket = ServerSocket()
+        try {
+            socket.reuseAddress = true
+            socket.bind(java.net.InetSocketAddress(portToBind), LISTEN_BACKLOG)
+            return socket
+        } catch (error: Exception) {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+            throw error
+        }
     }
 
     fun stop() {
@@ -80,6 +115,14 @@ class HttpServer(
         } catch (_: Exception) {
         }
         serverSocket = null
+        // 关闭所有存量 keep-alive 连接，强制对端重连到新的监听实例，避免新旧两个 server 并行收同一批传输
+        for (client in clients) {
+            try {
+                client.close()
+            } catch (_: Exception) {
+            }
+        }
+        clients.clear()
     }
 
     private fun handle(socket: Socket) {
@@ -90,8 +133,8 @@ class HttpServer(
                 val output = BufferedOutputStream(connection.getOutputStream())
 
                 // keep-alive：一条连接上连续处理多个请求，
-                // 避免每个分块都重新握手 + 慢启动
-                while (true) {
+                // 避免每个分块都重新握手 + 慢启动；stop() 后不再处理后续请求
+                while (running) {
                     val header = readHeader(input) ?: return
                     val lines = header.split("\r\n")
                     val requestLine = lines.firstOrNull()?.split(" ") ?: return
@@ -184,6 +227,7 @@ class HttpServer(
     companion object {
         /** 单个分块 2 MB，留出余量；超过就当成异常请求拒掉 */
         const val MAX_BODY_BYTES = 32 * 1024 * 1024
+        private const val LISTEN_BACKLOG = 128
 
         fun parseQuery(raw: String): Map<String, String> {
             val result = HashMap<String, String>()

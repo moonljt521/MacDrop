@@ -52,7 +52,7 @@ enum SubnetScan {
         }
 
         group.notify(queue: queue) {
-            NSLog("[MoonDrop] 局域网扫描完成：探测 \(candidates.count) 个地址，命中 \(found.count) 台")
+            NSLog("%@", "[MoonDrop] 局域网扫描完成：探测 \(candidates.count) 个地址，命中 \(found.count) 台")
             DispatchQueue.main.async { completion(found) }
         }
     }
@@ -80,7 +80,7 @@ enum SubnetScan {
         request.httpMethod = "GET"
         let done = DispatchSemaphore(value: 0)
         var result: Found?
-        URLSession.shared.dataTask(with: request) { data, response, _ in
+        LANHttp.session.dataTask(with: request) { data, response, _ in
             defer { done.signal() }
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let data,

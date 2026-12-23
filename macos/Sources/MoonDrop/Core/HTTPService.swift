@@ -75,10 +75,10 @@ final class HTTPService {
         }
         l.stateUpdateHandler = { [weak self] state in
             if case .failed(let err) = state {
-                NSLog("[MoonDrop] HTTP 监听失败: \(err)")
+                NSLog("%@", "[MoonDrop] HTTP 监听失败: \(err)")
             }
             if case .ready = state, let p = self?.listener?.port {
-                NSLog("[MoonDrop] HTTP 服务已启动，端口 \(p.rawValue)")
+                NSLog("%@", "[MoonDrop] HTTP 服务已启动，端口 \(p.rawValue)")
             }
         }
         listener = l

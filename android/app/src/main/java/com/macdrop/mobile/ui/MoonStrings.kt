@@ -99,6 +99,51 @@ object MoonStrings {
         "后台接收" to "Background Receiving",
         "去设置" to "Open Settings",
         "已允许" to "Allowed",
+        "后台运行已被系统限制，可能收不到文件 · 点按放行" to
+            "Background running is restricted and may miss files · Tap to allow",
+        "后台接收未关闭电池优化，锁屏后可能收不到 · 点按处理" to
+            "Battery optimization is on and may block receiving when locked · Tap to fix",
+        "检测到后台曾被系统冻结，点按查看保活设置" to
+            "Background process was frozen by the system · Tap to review keep-alive settings",
+        "后台接收与保活" to "Background Receiving & Keep-alive",
+        "常驻通知只代表系统通知还在，不代表 App 进程没被冻结。完成下面设置后，锁屏或切到后台也能直接收到文件。" to
+            "A persistent notification only means the notification is still shown, not that the app process is unfrozen. Complete the settings below to keep receiving with the screen off or in the background.",
+        "关闭电池优化" to "Turn Off Battery Optimization",
+        "应用智能省电（设为无限制）" to "App Battery Saver (set to No Restrictions)",
+        "允许自启动" to "Allow Auto-start",
+        "小米 / 红米提示：把「省电策略」设为「无限制」；再在最近任务里下拉 MoonDrop 卡片加锁，避免一键清理把服务清掉。" to
+            "Xiaomi / Redmi tip: set Battery Saver to No restrictions, then pull down the MoonDrop card in Recents and lock it so Clean Up won't kill the service.",
+        "后台保活自检" to "Background Keep-alive Self-check",
+        "约每分钟通过系统闹钟短暂唤醒自检一次（休眠省电模式下由系统调度间隔）；若监听端口失效会自动重建，不长期持有唤醒锁。关闭电池优化仍是根本。" to
+            "Wakes briefly via system alarm about once a minute (interval is scheduled by the system during deep sleep/battery saving) to verify and rebuild a broken listener. Holds no long-term wake lock; turning off battery optimization is still essential.",
+        "精确闹钟唤醒（可选）" to "Exact Alarm Wake-up (Optional)",
+        "去开启" to "Enable",
+        "已允许精确闹钟" to "Exact alarms are allowed",
+        "最近一次检测到后台冻结/长停顿：%s" to "Last background freeze/long stall detected: %s",
+        "已按说明设置好，清除提醒" to "Settings completed, dismiss reminder",
+        "未加入小米「无限制」后台名单，会被系统冻结 · 点按一键放行" to
+            "Not in Xiaomi's unrestricted background list and will be frozen · Tap to fix",
+        "一键加入小米「无限制」后台名单" to "Add to Xiaomi Unrestricted List (1-tap)",
+        "已加入" to "Added",
+        "一键开启" to "Enable (1-tap)",
+        "手动查看原生省电策略" to "Open system battery saver settings",
+        "小米 / 红米说明：澎湃OS 会把不在「无限制」名单（MILLET_NO_RESTRICT_APP）里的应用后台进程直接冻结，普通「关闭电池优化」按钮写不进这个名单。「一键开启」只需授权一次「修改系统设置」，加入后即使开着省电模式也能后台/锁屏接收。建议再开启自启动并在最近任务下拉卡片加锁。" to
+            "Xiaomi / Redmi: HyperOS directly freezes background processes that are not in its Millet unrestricted list (MILLET_NO_RESTRICT_APP), and the standard battery-optimization dialog cannot add it. \"Enable (1-tap)\" asks once for Write system settings permission to add MoonDrop only; it then works in background and with screen off even in battery saver mode. Also enable auto-start and lock the card in Recents.",
+        "未授予「修改系统设置」权限，可改用手动去设置" to
+            "Modify system settings permission not granted; try manual settings",
+        "已在小米「无限制」后台名单中" to "Already in Xiaomi's unrestricted background list",
+        "授权一键加入小米无限制名单" to "Allow one-tap Xiaomi unrestricted whitelist",
+        "澎湃OS 会把不在 Millet「无限制」名单里的应用后台进程直接冻结（即使常驻通知还在）。点击「去授权」开启 MoonDrop 的「修改系统设置」权限后返回，会自动把本应用加入该名单，不会修改任何其它设置。" to
+            "HyperOS freezes background processes not in the Millet unrestricted list even while a foreground notification is showing. Tap \"Grant\" and enable Modify system settings for MoonDrop; returning here will add only MoonDrop to that list and change nothing else.",
+        "去授权" to "Grant",
+        "手动去设置" to "Set manually",
+        "取消" to "Cancel",
+        "已加入小米「无限制」后台名单" to "Added to Xiaomi's unrestricted background list",
+        "写入失败，请改用手动去设置" to "Could not write setting; please use manual settings",
+        "常驻通知在，只说明通知和端口注册还挂着，不代表 App 进程没被系统冻结。" +
+            "小米 / 红米请把「省电策略」设为「无限制」、关闭电池优化、允许自启动并在最近任务加锁；" +
+            "App 也会用系统闹钟定期短暂唤醒自检，自动修复失效的监听。" to
+            "A persistent notification only shows that the notification and port registration remain, not that the app process is unfrozen. On Xiaomi / Redmi, set Battery Saver to No restrictions, turn off battery optimization, allow auto-start, and lock the app in Recents. MoonDrop also runs brief periodic system-alarm self-checks to repair broken listeners.",
         "连接详情" to "Connection",
         "存储位置与常见问题" to "Storage & Help",
         "后台接收，电池优化已关闭" to "Background Receiving, battery optimization is off",
@@ -165,9 +210,6 @@ object MoonStrings {
             "the same Wi-Fi; nearby Apple devices still show up as “Peer-to-peer” even on another " +
             "network.\n\nIf it is still missing, scan the network or enter the other device's IP " +
             "and port 52345 manually.",
-        "接收服务在前台通知里运行，切到后台也能继续接收。关闭电池优化可以减少锁屏后被系统冻结的情况。" to
-            "The receiving service runs with a foreground notification so transfers continue in " +
-            "the background. Turning off battery optimization reduces freezes after the screen locks.",
         "关于" to "About",
         "MoonDrop %s · 局域网直连，不经过云端。" to
             "MoonDrop %s · Same Wi-Fi direct, never via the cloud.",

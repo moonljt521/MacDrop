@@ -2,10 +2,13 @@ package com.macdrop.mobile
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.AlarmManager
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -106,6 +109,8 @@ class MainActivity : Activity() {
     private lateinit var clipboardSwitch: MoonSwitch
     private lateinit var batteryValue: TextView
     private lateinit var batteryRow: LinearLayout
+    private lateinit var keepAliveBanner: LinearLayout
+    private lateinit var keepAliveBannerText: TextView
 
     private lateinit var sendHint: TextView
     private lateinit var sendFileButton: MoonActionButton
@@ -190,6 +195,8 @@ class MainActivity : Activity() {
     private var sendingProgress = 0.0
     private var lastReceiveResult = ""
     private var pendingInstall: ReceivedEntry? = null
+    /** 去系统「修改系统设置」授权页后，返回 App 时自动完成小米无限制名单写入 */
+    private var pendingAutoMiuiWhitelist = false
     private var autoPickerArmed = false
     private var chooserVisible = false
 
@@ -220,7 +227,8 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
         }
 
-        startForegroundService(Intent(this, ReceiverService::class.java))
+        ReceiverLauncher.start(this)
+        KeepAliveScheduler.ensureScheduled(this)
         ReceiverRuntime.addListener(runtimeListener)
         refreshRuntime()
         refreshReceived()
@@ -269,6 +277,17 @@ class MainActivity : Activity() {
         }
         maybeAutoPresent()
         updateBatteryHint()
+        if (pendingAutoMiuiWhitelist) {
+            pendingAutoMiuiWhitelist = false
+            if (MiuiPowerWhitelist.canWrite(this)) {
+                applyMiuiWhitelistNow()
+            } else {
+                toast(MoonStrings.t("未授予「修改系统设置」权限，可改用手动去设置"))
+            }
+        }
+        updateKeepAliveBanner()
+        // 回到前台时顺带触发一次服务自检（不是收文件的前提，但可立刻修好坏掉的监听/广播）
+        ReceiverLauncher.start(this, preferForeground = true)
         captureClipboardText()
         // 用户可能换网络了，Wi-Fi 名字跟着更新
         wifiName = WiFiName.current(this)
@@ -282,6 +301,9 @@ class MainActivity : Activity() {
         screenVisible = false
         // 切后台/锁屏后，确认与结果都改走通知
         ReceiverRuntime.appVisible = false
+        // 关键修复：弹框还没点就被切后台时，必须立刻把待确认批次转成通知；
+        // 否则 Mac 一直收到 202 轮询，界面无框、后台无通知，只能再打开 App 才收得了。
+        ReceiverService.syncConfirmationNotification(this)
         // 选文件时 Activity 会 pause，但发现要继续跑：
         // 否则选完文件立刻发送时设备列表还没恢复，会误报“没有可用设备”。
     }
@@ -372,6 +394,31 @@ class MainActivity : Activity() {
         localStatusRow.addView(moonIcon(ui, R.drawable.ic_moon_chevron, 12, c.textSecondary),
             LinearLayout.LayoutParams(ui.dp(12), ui.dp(12)).apply { leftMargin = ui.dp(6) })
         content.addView(localStatusRow)
+
+        keepAliveBannerText = moonText(ui, "", 13f, c.warningText, ui.medium)
+        keepAliveBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = ui.dp(44)
+            setPadding(ui.dp(14), ui.dp(10), ui.dp(12), ui.dp(10))
+            background = moonRipple(
+                ui,
+                moonRounded(ui, c.warningTint, ui.radiusControl),
+                ui.alpha(c.warning, 0.16f)
+            )
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            addView(
+                keepAliveBannerText,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            addView(moonIcon(ui, R.drawable.ic_moon_chevron, 14, c.warningText))
+            setOnClickListener { showKeepAliveSheet() }
+        }
+        content.addView(keepAliveBanner, blockParams(top = 8).apply {
+            bottomMargin = -ui.dp(10)
+        })
 
         content.addView(moonText(ui, MoonStrings.t("发送到附近"), 29f, c.textPrimary, ui.medium).apply {
             tracked(MoonTrack.TIGHT)
@@ -663,7 +710,7 @@ class MainActivity : Activity() {
             background = moonRippleBackground(ui, c.textSecondary)
             isClickable = true
             isFocusable = true
-            setOnClickListener { requestIgnoreBatteryOptimizations() }
+            setOnClickListener { showKeepAliveSheet() }
         }
         sheet.add(batteryRow)
         sheet.add(moonDivider(ui, 44))
@@ -872,6 +919,7 @@ class MainActivity : Activity() {
             ReceiverRuntime.notice = ""
         }
         refreshTransferUi()
+        updateKeepAliveBanner()
         showNextReceiveConfirmation()
     }
 
@@ -1427,19 +1475,286 @@ class MainActivity : Activity() {
         }
     }
 
-    /// 锁屏后收不到文件，通常是系统的电池优化把前台服务冻结了。
+    /// 锁屏后收不到文件，通常是系统的电池优化 / 厂商后台冻结把前台服务进程冻住了。
     private fun updateBatteryHint() {
         if (!::batteryValue.isInitialized) return
-        val ignoring = isIgnoringBatteryOptimizations()
-        batteryValue.text = if (ignoring) MoonStrings.t("已允许") else MoonStrings.t("去设置")
+        val ready = isIgnoringBatteryOptimizations() && !isBackgroundRestrictedNow()
+        batteryValue.text = if (ready) MoonStrings.t("已允许") else MoonStrings.t("去设置")
         batteryValue.setTextColor(
-            if (ignoring) ui.colors.textSecondary else ui.colors.primaryStrong
+            if (ready) ui.colors.textSecondary else ui.colors.primaryStrong
         )
-        batteryRow.contentDescription = if (ignoring) {
+        batteryRow.contentDescription = if (ready) {
             MoonStrings.t("后台接收，电池优化已关闭")
         } else {
             MoonStrings.t("后台接收，点按关闭电池优化")
         }
+    }
+
+    private fun updateKeepAliveBanner() {
+        if (!::keepAliveBanner.isInitialized) return
+        val miuiListed = MiuiPowerWhitelist.isListed(this)
+        val ignoring = isIgnoringBatteryOptimizations()
+        val restricted = isBackgroundRestrictedNow()
+        val stalled = KeepAliveSettings.shouldRemindStall(this)
+        val show = !miuiListed || !ignoring || restricted || stalled
+        keepAliveBanner.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        val text = when {
+            !miuiListed -> MoonStrings.t("未加入小米「无限制」后台名单，会被系统冻结 · 点按一键放行")
+            restricted -> MoonStrings.t("后台运行已被系统限制，可能收不到文件 · 点按放行")
+            !ignoring -> MoonStrings.t("后台接收未关闭电池优化，锁屏后可能收不到 · 点按处理")
+            else -> MoonStrings.t("检测到后台曾被系统冻结，点按查看保活设置")
+        }
+        keepAliveBannerText.text = text
+        keepAliveBanner.contentDescription = text
+    }
+
+    private fun isBackgroundRestrictedNow(): Boolean =
+        try {
+            getSystemService(ActivityManager::class.java)?.isBackgroundRestricted == true
+        } catch (_: Exception) {
+            false
+        }
+
+    private fun isXiaomiDevice(): Boolean = MiuiPowerWhitelist.isMiuiDevice()
+
+    /** 首页警告条与设置页「后台接收」共用的保活设置面板 */
+    private fun showKeepAliveSheet() {
+        val c = ui.colors
+        val sheet = MoonSheet(this, ui, MoonStrings.t("后台接收与保活"))
+        sheet.add(
+            moonText(
+                ui,
+                MoonStrings.t("常驻通知只代表系统通知还在，不代表 App 进程没被冻结。完成下面设置后，锁屏或切到后台也能直接收到文件。"),
+                13f,
+                c.textSecondary
+            ).apply { setPadding(ui.dp(4), 0, ui.dp(4), ui.dp(6)) }
+        )
+        sheet.add(moonDivider(ui, 44))
+
+        val batteryOk = isIgnoringBatteryOptimizations()
+        sheet.add(keepAliveActionRow(
+            title = MoonStrings.t("关闭电池优化"),
+            value = if (batteryOk) MoonStrings.t("已允许") else MoonStrings.t("去设置"),
+            ok = batteryOk,
+            onClick = {
+                sheet.dismiss()
+                requestIgnoreBatteryOptimizations()
+            }
+        ))
+        sheet.add(moonDivider(ui, 44))
+
+        if (isXiaomiDevice()) {
+            val miuiListed = MiuiPowerWhitelist.isListed(this)
+            sheet.add(keepAliveActionRow(
+                title = MoonStrings.t("一键加入小米「无限制」后台名单"),
+                value = if (miuiListed) MoonStrings.t("已加入") else MoonStrings.t("一键开启"),
+                ok = miuiListed,
+                onClick = {
+                    sheet.dismiss()
+                    requestOrApplyMiuiWhitelist()
+                }
+            ))
+            sheet.add(moonDivider(ui, 44))
+            sheet.add(keepAliveActionRow(
+                title = MoonStrings.t("手动查看原生省电策略"),
+                value = MoonStrings.t("去设置"),
+                ok = false,
+                onClick = {
+                    sheet.dismiss()
+                    openMiuiBatterySettings()
+                }
+            ))
+            sheet.add(moonDivider(ui, 44))
+            sheet.add(keepAliveActionRow(
+                title = MoonStrings.t("允许自启动"),
+                value = MoonStrings.t("去设置"),
+                ok = false,
+                onClick = {
+                    sheet.dismiss()
+                    openMiuiAutoStartSettings()
+                }
+            ))
+            sheet.add(moonDivider(ui, 44))
+            sheet.add(
+                moonText(
+                    ui,
+                    MoonStrings.t("小米 / 红米说明：澎湃OS 会把不在「无限制」名单（MILLET_NO_RESTRICT_APP）里的应用后台进程直接冻结，普通「关闭电池优化」按钮写不进这个名单。「一键开启」只需授权一次「修改系统设置」，加入后即使开着省电模式也能后台/锁屏接收。建议再开启自启动并在最近任务下拉卡片加锁。"),
+                    12f,
+                    c.textSecondary
+                ).apply { setPadding(ui.dp(4), ui.dp(10), ui.dp(4), ui.dp(4)) }
+            )
+        }
+
+        // 心跳自检开关：默认开，用系统闹钟周期性解冻自检
+        val heartbeatSwitch = MoonSwitch(this, ui).apply {
+            setCheckedSilently(KeepAliveSettings.isEnabled(this@MainActivity))
+            contentDescription = MoonStrings.t("后台保活自检")
+            onCheckedChange = { checked ->
+                KeepAliveSettings.setEnabled(this@MainActivity, checked)
+            }
+        }
+        sheet.add(settingRow(MoonStrings.t("后台保活自检"), heartbeatSwitch))
+        sheet.add(
+            moonText(
+                ui,
+                MoonStrings.t("约每分钟通过系统闹钟短暂唤醒自检一次（休眠省电模式下由系统调度间隔）；若监听端口失效会自动重建，不长期持有唤醒锁。关闭电池优化仍是根本。"),
+                12f,
+                c.textSecondary
+            ).apply { setPadding(ui.dp(4), ui.dp(2), ui.dp(4), ui.dp(6)) }
+        )
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            val exactOk = KeepAliveScheduler.canScheduleExact(this)
+            sheet.add(moonDivider(ui, 44))
+            sheet.add(keepAliveActionRow(
+                title = MoonStrings.t("精确闹钟唤醒（可选）"),
+                value = if (exactOk) MoonStrings.t("已允许") else MoonStrings.t("去开启"),
+                ok = exactOk,
+                onClick = {
+                    sheet.dismiss()
+                    if (exactOk) {
+                        toast(MoonStrings.t("已允许精确闹钟"))
+                    } else {
+                        openSafeSettings(
+                            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")),
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                        )
+                    }
+                }
+            ))
+        }
+
+        if (KeepAliveSettings.shouldRemindStall(this)) {
+            val lastAt = KeepAliveSettings.lastStallAt(this)
+            if (lastAt > 0L) {
+                val timeText = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(java.util.Date(lastAt))
+                sheet.add(
+                    moonText(
+                        ui,
+                        MoonStrings.f("最近一次检测到后台冻结/长停顿：%s", timeText),
+                        12f,
+                        c.warningText
+                    ).apply { setPadding(ui.dp(4), ui.dp(10), ui.dp(4), ui.dp(4)) }
+                )
+            }
+            sheet.addAction(R.drawable.ic_moon_check, MoonStrings.t("已按说明设置好，清除提醒")) {
+                KeepAliveSettings.clearStall(this)
+                updateKeepAliveBanner()
+                sheet.dismiss()
+            }
+        }
+        sheet.show()
+    }
+
+    private fun keepAliveActionRow(
+        title: String,
+        value: String,
+        ok: Boolean,
+        onClick: () -> Unit
+    ): LinearLayout {
+        val c = ui.colors
+        return settingRow(title, LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                moonText(
+                    ui, value, MoonType.META,
+                    if (ok) c.textSecondary else c.primaryStrong
+                )
+            )
+            addView(moonIcon(ui, R.drawable.ic_moon_chevron, 16, c.textTertiary).apply {
+                setPadding(ui.dp(4), 0, 0, 0)
+            })
+        }).apply {
+            background = moonRippleBackground(ui, c.textSecondary)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun requestOrApplyMiuiWhitelist() {
+        if (MiuiPowerWhitelist.isListed(this)) {
+            toast(MoonStrings.t("已在小米「无限制」后台名单中"))
+            updateKeepAliveBanner()
+            return
+        }
+        if (MiuiPowerWhitelist.canWrite(this)) {
+            applyMiuiWhitelistNow()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(MoonStrings.t("授权一键加入小米无限制名单"))
+            .setMessage(MoonStrings.t(
+                "澎湃OS 会把不在 Millet「无限制」名单里的应用后台进程直接冻结（即使常驻通知还在）。" +
+                    "点击「去授权」开启 MoonDrop 的「修改系统设置」权限后返回，会自动把本应用加入该名单，不会修改任何其它设置。"
+            ))
+            .setPositiveButton(MoonStrings.t("去授权")) { _, _ ->
+                pendingAutoMiuiWhitelist = true
+                openSafeSettings(
+                    Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")),
+                    Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS),
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                )
+            }
+            .setNeutralButton(MoonStrings.t("手动去设置")) { _, _ ->
+                openMiuiBatterySettings()
+            }
+            .setNegativeButton(MoonStrings.t("取消"), null)
+            .show()
+    }
+
+    private fun applyMiuiWhitelistNow() {
+        val ok = MiuiPowerWhitelist.addSelf(this)
+        updateKeepAliveBanner()
+        updateBatteryHint()
+        if (ok) {
+            KeepAliveScheduler.ensureScheduled(this)
+            toast(MoonStrings.t("已加入小米「无限制」后台名单"))
+        } else {
+            toast(MoonStrings.t("写入失败，请改用手动去设置"))
+        }
+    }
+
+    private fun openMiuiBatterySettings() {
+        val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        openSafeSettings(
+            // 小米 PowerKeeper 单应用省电策略页（不同 HyperOS/MIUI 版本参数兼容，失败自动回退）
+            Intent().setComponent(
+                ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.AppConfigActivity")
+            ).putExtra("package_name", packageName),
+            Intent("miui.intent.action.POWER_HIDE_MODE_APP_CONFIG"),
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            appDetails
+        )
+    }
+
+    private fun openMiuiAutoStartSettings() {
+        openSafeSettings(
+            Intent().setComponent(
+                ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                )
+            ),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        )
+    }
+
+    /** 依次尝试能解析到系统 Activity 的 Intent，都不可用时给出明确提示，绝不抛异常闪退 */
+    private fun openSafeSettings(vararg intents: Intent) {
+        for (intent in intents) {
+            try {
+                if (intent.resolveActivity(packageManager) != null) {
+                    startActivity(intent)
+                    return
+                }
+            } catch (error: Exception) {
+                // 继续尝试下一个候选
+            }
+        }
+        toast(MoonStrings.t("无法打开系统设置"))
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean =
@@ -1735,7 +2050,9 @@ class MainActivity : Activity() {
         )))
         sheet.add(helpHeading(MoonStrings.t("后台接收")))
         sheet.add(helpBody(MoonStrings.t(
-            "接收服务在前台通知里运行，切到后台也能继续接收。关闭电池优化可以减少锁屏后被系统冻结的情况。"
+            "常驻通知在，只说明通知和端口注册还挂着，不代表 App 进程没被系统冻结。" +
+                "小米 / 红米请把「省电策略」设为「无限制」、关闭电池优化、允许自启动并在最近任务加锁；" +
+                "App 也会用系统闹钟定期短暂唤醒自检，自动修复失效的监听。"
         )))
         sheet.add(helpHeading(MoonStrings.t("收文件时的通知")))
         sheet.add(helpBody(MoonStrings.t(

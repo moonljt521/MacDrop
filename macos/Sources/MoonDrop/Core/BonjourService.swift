@@ -118,7 +118,7 @@ final class BonjourService: NSObject {
         published = false
         svc.publish()
         advertiser = svc
-        NSLog("[MoonDrop] Bonjour 广告启动: \(instanceName) (端口 \(ownPort))")
+        NSLog("%@", "[MoonDrop] Bonjour 广告启动: \(instanceName) (端口 \(ownPort))")
     }
 
     private func scheduleRepublish() {
@@ -182,7 +182,7 @@ final class BonjourService: NSObject {
                 self.scheduleRepublish()
             }
             if self.browser != nil, Date().timeIntervalSince(self.lastActivity) > Self.staleAfter {
-                NSLog("[MoonDrop] Bonjour 浏览超过 \(Int(Self.staleAfter)) 秒无回调，重启浏览")
+                NSLog("%@", "[MoonDrop] Bonjour 浏览超过 \(Int(Self.staleAfter)) 秒无回调，重启浏览")
                 self.browse()
             }
         }
@@ -270,7 +270,7 @@ final class BonjourService: NSObject {
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 3
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
+        LANHttp.session.dataTask(with: req) { data, resp, _ in
             var peerName = name
             var peerType = ""
             if let data,
@@ -312,7 +312,7 @@ extension BonjourService: NetServiceBrowserDelegate {
             return
         }
         cancelPendingRemoval(serviceName: service.name)
-        NSLog("[MoonDrop] 发现对端: \(service.name)")
+        NSLog("%@", "[MoonDrop] 发现对端: \(service.name)")
         service.delegate = self
         resolving.insert(service)
         service.resolve(withTimeout: 5)
@@ -322,7 +322,7 @@ extension BonjourService: NetServiceBrowserDelegate {
                            didRemove service: NetService,
                            moreComing: Bool) {
         touch()
-        NSLog("[MoonDrop] 对端消失: \(service.name)")
+        NSLog("%@", "[MoonDrop] 对端消失: \(service.name)")
         resolving.remove(service)
         scheduleRemoval(serviceName: service.name)
     }
@@ -330,7 +330,7 @@ extension BonjourService: NetServiceBrowserDelegate {
     func netServiceBrowser(_ browser: NetServiceBrowser,
                            didNotSearch errorDict: [String: NSNumber]) {
         // 常见于本地网络权限还没批下来：批完权限后浏览不会自己恢复，必须重启
-        NSLog("[MoonDrop] Bonjour 浏览失败: \(errorDict)，\(Int(Self.staleAfter)) 秒内自动重试")
+        NSLog("%@", "[MoonDrop] Bonjour 浏览失败: \(errorDict)，\(Int(Self.staleAfter)) 秒内自动重试")
         lastActivity = .distantPast
     }
 }
@@ -340,7 +340,7 @@ extension BonjourService: NetServiceDelegate {
         touch()
         published = true
         publishFailures = 0
-        NSLog("[MoonDrop] Bonjour 广告已上线: \(sender.name) (端口 \(sender.port))")
+        NSLog("%@", "[MoonDrop] Bonjour 广告已上线: \(sender.name) (端口 \(sender.port))")
     }
 
     /// 本地网络权限被拒时，注册可能既不成功也不报错；这里必须留痕，否则问题无从排查。
@@ -352,9 +352,9 @@ extension BonjourService: NetServiceDelegate {
             // 连发两次都失败，几乎可以确定是实例名撞车
             instanceSuffix += 1
             publishFailures = 0
-            NSLog("[MoonDrop] 广播名「\(baseName)」被占用，改用「\(baseName) (\(instanceSuffix))」重试")
+            NSLog("%@", "[MoonDrop] 广播名「\(baseName)」被占用，改用「\(baseName) (\(instanceSuffix))」重试")
         }
-        NSLog("[MoonDrop] Bonjour 广告失败: \(errorDict)")
+        NSLog("%@", "[MoonDrop] Bonjour 广告失败: \(errorDict)")
         scheduleRepublish()
     }
 
@@ -365,7 +365,7 @@ extension BonjourService: NetServiceDelegate {
         cancelPendingRemoval(serviceName: sender.name)
         let candidates = BonjourService.candidates(from: sender.addresses ?? [])
         guard let best = candidates.first else {
-            NSLog("[MoonDrop] 解析地址失败: \(sender.name)")
+            NSLog("%@", "[MoonDrop] 解析地址失败: \(sender.name)")
             scheduleResolveRetry(sender)
             return
         }
@@ -383,7 +383,7 @@ extension BonjourService: NetServiceDelegate {
                 alternatives.append(trimmed)
             }
         }
-        NSLog("[MoonDrop] 解析对端 \(sender.name) → \(best.ip):\(sender.port)")
+        NSLog("%@", "[MoonDrop] 解析对端 \(sender.name) → \(best.ip):\(sender.port)")
         upsert(Peer(host: best.ip,
                     port: UInt16(clamping: sender.port),
                     name: sender.name,
@@ -406,7 +406,7 @@ extension BonjourService: NetServiceDelegate {
                     didNotResolve errorDict: [String: NSNumber]) {
         touch()
         resolving.remove(sender)
-        NSLog("[MoonDrop] 解析超时: \(sender.name) \(errorDict)")
+        NSLog("%@", "[MoonDrop] 解析超时: \(sender.name) \(errorDict)")
         scheduleResolveRetry(sender)
     }
 

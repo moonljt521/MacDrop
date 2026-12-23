@@ -82,7 +82,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     // MARK: - 面板转发（供 AppDelegate 调用）
 
-    func showProgress(_ fraction: Double) { panel.updateProgress(fraction) }
+    func showProgress(_ fraction: Double, statusNote: String = "") {
+        panel.updateProgress(fraction, statusNote: statusNote)
+    }
     func showResult(_ text: String, isError: Bool = false) { panel.finishProgress(text: text, isError: isError) }
     func refreshPanelStatus() { panel.refreshStatus() }
     func beginReceive() { panel.beginReceive() }
