@@ -26,6 +26,8 @@ class TransferCancelledException : IOException(MoonStrings.t("已取消发送"))
 
 class ReceiverCancelledException(message: String) : IOException(message.ifBlank { MoonStrings.t("接收方已取消接收") })
 
+class IncompleteReadException(message: String) : IOException(message)
+
 class TransferClient {
 
     /** 单次发送的取消状态：记录在途连接，取消时一并断开 */
@@ -108,8 +110,7 @@ class TransferClient {
             val sessions = mutableListOf<Session>()
             try {
                 val prepared = files.map { file ->
-                    if (run.aborted.get()) throw TransferCancelledException()
-                    if (file.size <= 0) copyToCache(file, resolver, batchCache, run) else file
+                    prepareForSend(file, resolver, batchCache, run)
                 }
                 val total = prepared.sumOf { it.size }
                 val bases = (listOf(peer.host) + peer.alternatives).map {
@@ -196,7 +197,8 @@ class TransferClient {
                     val readers = waveIndices.map { i ->
                         thread(name = "macdrop-read-$i") {
                             try {
-                                resolver.openInputStream(prepared[i].uri)?.use { input ->
+                                val file = prepared[i]
+                                resolver.openInputStream(file.uri)?.use { input ->
                                     val buffer = ByteArray(CHUNK_SIZE)
                                     var offset = 0L
                                     while (!aborted.get()) {
@@ -207,6 +209,15 @@ class TransferClient {
                                             filled += count
                                         }
                                         if (filled == 0) break
+                                        // 流里读到的字节数和 begin 声明的 size 对不上：
+                                        // 别发出去让接收端回 400「分块大小不符」，在这里就报清楚
+                                        if (offset + filled > file.size ||
+                                            (filled < buffer.size && offset + filled != file.size)
+                                        ) {
+                                            throw IncompleteReadException(
+                                                MoonStrings.f("「%s」读取不完整，请先保存到本机后再发送", file.name)
+                                            )
+                                        }
                                         val chunk = buffer.copyOf(filled)
                                         while (!aborted.get()) {
                                             if (queue.offer(
@@ -267,26 +278,92 @@ class TransferClient {
 
     private fun chunkCount(size: Long): Int = ((size + CHUNK_SIZE - 1) / CHUNK_SIZE).toInt()
 
+    /**
+     * 发送前的准备：确定一个和真实字节数一致的 size。
+     *
+     * file:// 指向的是本地文件（含我们自己缓存出来的临时文件），长度可以直接信；
+     * content://（相册、云盘、其它 App 分享进来的）长度可能不准，先落缓存按实际字节数定长。
+     */
+    private fun prepareForSend(file: OutgoingFile, resolver: ContentResolver, batchCache: File, run: ActiveRun): OutgoingFile {
+        if (run.aborted.get()) throw TransferCancelledException()
+        if (file.uri.scheme == "file" && file.size > 0) return file
+        // 已知体积的大视频不重复落盘（省一份拷贝与缓存空间），直接按声明大小流式发；
+        // 读取时长度对不上会在 reader 里报清楚
+        if (file.size > SPOOL_MAX_BYTES) return file
+        return try {
+            copyToCache(file, resolver, batchCache, run)
+        } catch (error: IncompleteReadException) {
+            throw error
+        } catch (error: Exception) {
+            if (run.aborted.get()) throw TransferCancelledException()
+            // 缓存空间不够等读不进缓存的情况：退回按声明大小直接流式发送，
+            // 读取时长度对不上会明确报错，不会让接收端回 400「分块大小不符」
+            if (file.size > 0) file else throw error
+        }
+    }
+
+    /**
+     * 把文件整份读进本地缓存，用「实际读到的字节数」定长。
+     *
+     * 相册、云盘、其它 App 分享出来的 URI，OpenableColumns.SIZE / statSize 都可能和
+     * 流里真正的字节数对不上（媒体库缓存没更新、原图还在云端、流被截断……）。接收端按
+     * begin 里声明的 size 严格校验每一块（末块 = size - offset），差几个字节就回
+     * 400「分块大小不符」。所以先落一份缓存、以真实字节数为准。
+     */
     private fun copyToCache(file: OutgoingFile, resolver: ContentResolver, batchCache: File, run: ActiveRun): OutgoingFile {
         batchCache.mkdirs()
-        val temp = File(batchCache, UUID.randomUUID().toString())
-        try {
-            if (run.aborted.get()) throw TransferCancelledException()
-            resolver.openInputStream(file.uri)?.use { input ->
-                temp.outputStream().use { output ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        if (run.aborted.get()) throw TransferCancelledException()
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        output.write(buffer, 0, count)
-                    }
+        var copied = -1L
+        var temp: File? = null
+        for (attempt in 0 until SPOOL_ATTEMPTS) {
+            val candidate = File(batchCache, UUID.randomUUID().toString())
+            try {
+                copied = readToFile(file, resolver, candidate, run)
+            } catch (error: Exception) {
+                candidate.delete()
+                if (run.aborted.get() && error !is TransferCancelledException) throw TransferCancelledException()
+                throw error
+            }
+            // 读到的比声明的少：云端原图可能还没下完就被截断，重开一次流再读；
+            // 两次都一样短就报错，不把残缺文件当成功发出去
+            if (file.size > 0 && copied < file.size && attempt + 1 < SPOOL_ATTEMPTS) {
+                candidate.delete()
+                continue
+            }
+            temp = candidate
+            break
+        }
+        val spooled = temp ?: throw IncompleteReadException(
+            MoonStrings.f("「%s」读取不完整，请先保存到本机后再发送", file.name)
+        )
+        if (file.size > 0 && spooled.length() < file.size) {
+            spooled.delete()
+            throw IncompleteReadException(
+                MoonStrings.f("「%s」读取不完整，请先保存到本机后再发送", file.name)
+            )
+        }
+        if (copied != file.size) {
+            MobileLog.write("文件长度以实际读取为准：${file.name} 声明=${file.size} 实际=$copied")
+        }
+        return OutgoingFile(Uri.fromFile(spooled), file.name, file.relativePath, spooled.length())
+    }
+
+    private fun readToFile(file: OutgoingFile, resolver: ContentResolver, target: File, run: ActiveRun): Long {
+        if (run.aborted.get()) throw TransferCancelledException()
+        val input = resolver.openInputStream(file.uri)
+            ?: throw IOException(MoonStrings.f("无法读取 %s", file.name))
+        input.use {
+            target.outputStream().use { output ->
+                val buffer = ByteArray(256 * 1024)
+                var total = 0L
+                while (true) {
+                    if (run.aborted.get()) throw TransferCancelledException()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                    total += count
                 }
-            } ?: throw IOException(MoonStrings.f("无法读取 %s", file.name))
-            return OutgoingFile(Uri.fromFile(temp), file.name, file.relativePath, temp.length())
-        } catch (error: Exception) {
-            temp.delete()
-            throw error
+                return total
+            }
         }
     }
 
@@ -556,6 +633,10 @@ class TransferClient {
     companion object {
         private const val CHUNK_SIZE = 2 * 1024 * 1024
         private const val PARALLEL_CHUNKS = 3
+        /** 读进缓存时发现比声明的短，最多读几遍（云端流偶发提前 EOF） */
+        private const val SPOOL_ATTEMPTS = 2
+        /** 超过这个体积的 content:// 文件不预先落盘拷贝（相册里的超大视频） */
+        private const val SPOOL_MAX_BYTES = 128L * 1024 * 1024
         private const val CONFIRM_TIMEOUT_MS = 300_000L
 
         /**

@@ -366,6 +366,8 @@ object MoonStrings {
         "无法写入相册目录" to "Unable to write to Photos",
         "无法移除下载目录里的原件" to "Unable to remove the original from Downloads",
         "无法读取 %s" to "Unable to read %s",
+        "「%s」读取不完整，请先保存到本机后再发送" to
+            "“%s” was not fully read. Save it to this device first, then send again.",
         "无法连接对端" to "Unable to reach the device",
         "对方正在接收其它文件，请稍后重试" to "The other device is receiving other files. Try again shortly.",
         "%s（对方可能在后台或已离线，请在对方屏幕上打开 MoonDrop）" to

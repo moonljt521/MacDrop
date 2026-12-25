@@ -196,6 +196,7 @@ tools/    图标生成脚本
 - 分发 zip 而非 `.app` 目录，避免 AppleDouble 文件破坏签名。
 - Android 相册重复：`MediaStore` 的集合只是同一张表按 MIME 划分的视图，放在 `Download/` 里的 JPG 同样会被图库索引。别再「先存下载、再复制一份到 `Pictures/`」——在 `save()` 里一次性把媒体写进最终相册目录，并让已接收列表同时查询所有落点目录。
 - 清空不能删相册资产：Android 只删 `Downloads` 条目并记一个清空时间戳（秒），`Images` / `Video` 查询加 `DATE_ADDED > 清空时间`（时间戳回退 1 秒，避免同一秒新收的文件被永久隐藏）。旧照片留在系统相册，列表看起来是空的。
+- Android 发送相册 / 云盘等 `content://` 文件时不能信 `OpenableColumns.SIZE`（媒体库缓存会偏大偏小，云端原图还会提前 EOF）：接收端按 `begin` 声明的 size 逐块严格校验（末块 = size - offset），差几个字节就回 400「分块大小不符」。现在 `resolveFile` 优先取 `openFileDescriptor().statSize`，发送前把 content:// 文件先读进缓存、按实际读到的字节数定长（> 128 MB 的大视频除外）；读到的比声明的短会重读一次，仍短就报「读取不完整」而不是发出去让对端回 400。
 - 接收端同时在收的文件数有上限（8）。发送端如果一次性把所有文件的会话都建出来，第 9 个会被拒（429）导致整个传输失败 —— 现在改成分批建会话：建一批 → 传完这批（`finish` 会让接收端释放槽位）→ 再建下一批。`macos/test-multi-file.sh` 覆盖这一条。
 - macOS 发送端不要在 `URLSession` 的回调里阻塞等另一个请求：它的完成回调跑在**串行**队列上，在回调里 `semaphore.wait()` 等下一个请求的回调会直接死锁（表现为「会话都建好了，但一个分块都发不出去」）。空文件的收尾必须交给工作线程做，不能在回调线程上做。
 - iOS 图标没有放在资源目录的 `AppIcon.appiconset` 里，而是用散装 PNG + `CFBundleIconFiles` 声明：actool 编译含设备 idiom 的图标集时要把模拟器平台一起裁剪，强制要求本机装过模拟器 runtime（没有就报 `No available simulator runtypes for platform iphonesimulator`）。资源目录里只留 1024 的 marketing 图标，设备尺寸的 PNG 作为普通资源打包。**在装了模拟器 runtime 的机器上建议改回资源目录图标**。

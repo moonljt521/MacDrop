@@ -2369,9 +2369,29 @@ class MainActivity : Activity() {
             }
         } catch (_: Exception) {
         }
+        // OpenableColumns.SIZE 对相册 / 云盘 provider 常常不准（有的偏大几十字节，
+        // 有的写的是缩略图大小）；真实字节数以打开文件描述符后的 statSize 为准，
+        // 拿不到再退回 SIZE / 文件长度
+        val stat = statSizeOf(uri)
+        if (stat > 0) size = stat
         if (size <= 0) size = lengthOf(uri)
         val safe = NetUtil.sanitizeName(name)
         return OutgoingFile(uri, safe, safe, size)
+    }
+
+    private fun statSizeOf(uri: Uri): Long {
+        if (uri.scheme == "file") {
+            return try {
+                uri.path?.let { File(it).length() } ?: 0L
+            } catch (_: Exception) {
+                0L
+            }
+        }
+        return try {
+            contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize.coerceAtLeast(0) } ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
     }
 
     private fun lengthOf(uri: Uri): Long {
